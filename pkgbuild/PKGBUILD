@@ -1,0 +1,26 @@
+pkgname=purrmo
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Silky GPU optical-flow slow-motion and high-FPS video studio'
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+depends=('qt6-base' 'qt6-declarative' 'qt6-multimedia' 'qt6-multimedia-ffmpeg' 'qt6-svg' 'qt6-wayland' 'qt6-imageformats' 'ffmpeg' 'sqlite' 'mesa' 'libva' 'xdg-desktop-portal')
+makedepends=('cmake' 'gcc' 'pkgconf')
+optdepends=(
+  'cuda: NVIDIA CUDA zero-copy optical flow acceleration (if built with CUDA Toolkit)'
+  'libva-nvidia-driver: NVIDIA VA-API backend support'
+  'intel-media-driver: Intel Quick Sync / VA-API hardware encoding on Gen12+ GPUs'
+)
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/.."
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DPURRMO_BUILD_TESTS=OFF
+  cmake --build build -j"$(nproc)"
+}
+
+package() {
+  cd "$startdir/.."
+  DESTDIR="$pkgdir" cmake --install build --prefix /usr
+}

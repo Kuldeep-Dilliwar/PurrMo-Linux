@@ -1,0 +1,28 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="qml/Main.qml">qml/Main.qml</file>
+        <file alias="qml/Theme.qml">qml/Theme.qml</file>
+        <file alias="qml/StudioScreen.qml">qml/StudioScreen.qml</file>
+        <file alias="qml/GalleryScreen.qml">qml/GalleryScreen.qml</file>
+        <file alias="qml/components/PurrMoIcon.qml">qml/components/PurrMoIcon.qml</file>
+        <file alias="qml/components/StrawberryMilkAtmosphere.qml">qml/components/StrawberryMilkAtmosphere.qml</file>
+        <file alias="qml/components/CatEarBrandMark.qml">qml/components/CatEarBrandMark.qml</file>
+        <file alias="qml/components/PawProgressMeter.qml">qml/components/PawProgressMeter.qml</file>
+        <file alias="qml/components/RoundedImage.qml">qml/components/RoundedImage.qml</file>
+        <file alias="qml/components/VideoPlayerStage.qml">qml/components/VideoPlayerStage.qml</file>
+        <file alias="qml/components/TrimFilmstripBar.qml">qml/components/TrimFilmstripBar.qml</file>
+        <file alias="qml/components/HardwareStatusPill.qml">qml/components/HardwareStatusPill.qml</file>
+        <file alias="qml/components/HardwareInfoSheet.qml">qml/components/HardwareInfoSheet.qml</file>
+        <file alias="qml/components/RenderProgressDialog.qml">qml/components/RenderProgressDialog.qml</file>
+        <file alias="qml/components/RenderQueueSheet.qml">qml/components/RenderQueueSheet.qml</file>
+        <file alias="qml/components/ShareClipDialog.qml">qml/components/ShareClipDialog.qml</file>
+
+        <file alias="images/ic_purrmo_logo.webp">../assets/drawable/ic_purrmo_logo.webp</file>
+        <file alias="images/img_purrmo_empty_gallery.webp">../assets/drawable/img_purrmo_empty_gallery.webp</file>
+        <file alias="images/img_purrmo_hero_cat.webp">../assets/drawable/img_purrmo_hero_cat.webp</file>
+        <file alias="images/img_purrmo_rendering_cat.webp">../assets/drawable/img_purrmo_rendering_cat.webp</file>
+
+        <file alias="fonts/fredoka.ttf">../assets/fonts/fredoka.ttf</file>
+        <file alias="fonts/quicksand.ttf">../assets/fonts/quicksand.ttf</file>
+    </qresource>
+</RCC>

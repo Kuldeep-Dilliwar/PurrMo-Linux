@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+"$ROOT/bin/build"
+QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 "$ROOT/build/purrmo_tests"

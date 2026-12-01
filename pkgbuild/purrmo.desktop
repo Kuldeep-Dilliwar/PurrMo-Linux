@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PurrMo
+GenericName=Optical-Flow Slow-Motion Video Studio
+Comment=Silky GPU optical-flow slow-motion & high-FPS video studio
+Exec=purrmo %f
+Icon=purrmo
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;Qt;
+MimeType=video/mp4;video/quicktime;video/x-matroska;video/webm;video/x-msvideo;
+StartupWMClass=purrmo

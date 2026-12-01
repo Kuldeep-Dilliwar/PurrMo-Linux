@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+"$ROOT/bin/build"
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
+install -Dm755 "$ROOT/build/purrmo" "$HOME/.local/bin/purrmo"
+install -Dm644 "$ROOT/assets/purrmo.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/purrmo.svg"
+install -Dm644 "$ROOT/pkgbuild/purrmo.desktop" "$HOME/.local/share/applications/purrmo.desktop"
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+fi
+echo "Installed purrmo to $HOME/.local/bin/purrmo and desktop launcher"

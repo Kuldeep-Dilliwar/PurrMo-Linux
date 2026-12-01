@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+if [ ! -x "$ROOT/build/purrmo" ]; then
+    "$ROOT/bin/build"
+fi
+exec "$ROOT/build/purrmo" "$@"
