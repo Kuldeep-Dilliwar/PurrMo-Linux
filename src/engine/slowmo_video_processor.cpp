@@ -816,6 +816,8 @@ bool muxVideoWithAllAudioAndSubtitles(
     avcodec_parameters_copy(outVStream->codecpar, inVStream->codecpar);
     outVStream->codecpar->codec_tag = 0;
     outVStream->time_base = inVStream->time_base;
+    outVStream->avg_frame_rate = inVStream->avg_frame_rate;
+    outVStream->r_frame_rate = inVStream->r_frame_rate;
 
     for (auto &track : tracks) {
         if (track.packets.empty()) continue;
@@ -1033,7 +1035,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
     const bool rotated = (rotation == 90 || rotation == 270);
     const AVRational guessedRate = av_guess_frame_rate(inFmt, vStream, nullptr);
     const int sourceFps = (guessedRate.num > 0 && guessedRate.den > 0)
-                              ? std::clamp(static_cast<int>(std::llround(av_q2d(guessedRate))), 15, 240)
+                              ? std::clamp(static_cast<int>(std::llround(av_q2d(guessedRate))), 15, 360)
                               : 30;
     int sourceBitRate = 0;
     if (vStream->codecpar->bit_rate > 0) {
@@ -1056,7 +1058,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
     const qint64 preTrimMs = std::max<qint64>(300, request.trimEndMs - request.trimStartMs);
     {
         auto [estW, estH] = OutputResolutionHelper::resolveWorkingDimensions(rawWidth, rawHeight, request.outputQuality, 2, 4096);
-        const int estFps = resolveTargetFps(request.targetFpsPreset, sourceFps, 240);
+        const int estFps = resolveTargetFps(request.targetFpsPreset, sourceFps, 360, request.customFps);
         const int estBitRate = OutputResolutionHelper::resolveTargetBitRate(estW, estH, estFps, request.outputQuality, sourceBitRate);
         const double estOutSec = (static_cast<double>(preTrimMs) / 1000.0) /
                                  std::clamp(static_cast<double>(speedPresetInfo(request.speedPreset).factor), 0.125, 1.0);
@@ -1105,7 +1107,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
     const bool hasCudaDevice = false;
 #endif
 
-    const int requestedFps = resolveTargetFps(request.targetFpsPreset, sourceFps, 240);
+    const int requestedFps = resolveTargetFps(request.targetFpsPreset, sourceFps, 360, request.customFps);
     const std::vector<int> fpsLadder = [&]() {
         std::vector<int> v;
         for (int candidate : {requestedFps, 120, 60, 30}) {
@@ -1342,6 +1344,8 @@ RenderResult SlowMoVideoProcessor::processVideo(
         return failCleanup(QStringLiteral("Failed to copy encoder parameters to MP4 stream."));
     }
     outVStream->time_base = encCtx->time_base;
+    outVStream->avg_frame_rate = encCtx->framerate;
+    outVStream->r_frame_rate = encCtx->framerate;
 
     if (!(outFmt->oformat->flags & AVFMT_NOFILE)) {
         if (avio_open(&outFmt->pb, targetPath.toUtf8().constData(), AVIO_FLAG_WRITE) < 0) {

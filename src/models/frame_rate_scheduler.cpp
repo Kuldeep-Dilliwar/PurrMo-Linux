@@ -7,7 +7,7 @@ namespace purrmo {
 
 FrameRateScheduler::FrameRateScheduler(float speedFactor, int targetFps)
     : m_safeSpeed(std::clamp(static_cast<double>(speedFactor), 0.125, 1.0)),
-      m_safeFps(std::clamp<qint64>(targetFps, 15, 240)) {}
+      m_safeFps(std::clamp<qint64>(targetFps, 15, 360)) {}
 
 ScheduledFrame FrameRateScheduler::onFirstSourceFrame(qint64 srcPtsUs) {
     m_hasFirstFrame = true;
@@ -54,9 +54,10 @@ bool FrameRateScheduler::requiresOpticalFlow(const std::vector<ScheduledFrame> &
 int FrameRateScheduler::resolveSafeOutputFps(
     int sourceFps,
     TargetFpsPreset preset,
-    int maxHardwareFps) {
-    const int safeCap = std::clamp(maxHardwareFps, 24, 240);
-    const int desired = resolveTargetFps(preset, sourceFps, safeCap);
+    int maxHardwareFps,
+    int customFps) {
+    const int safeCap = std::clamp(maxHardwareFps, 24, 360);
+    const int desired = resolveTargetFps(preset, sourceFps, safeCap, customFps);
     return std::clamp(desired, 15, safeCap);
 }
 

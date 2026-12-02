@@ -25,7 +25,8 @@ public:
     static int resolveSafeOutputFps(
         int sourceFps,
         TargetFpsPreset preset,
-        int maxHardwareFps);
+        int maxHardwareFps,
+        int customFps = 144);
 
     static std::optional<qint64> shiftPassthroughAudioPtsUs(
         qint64 sampleTimeUs,

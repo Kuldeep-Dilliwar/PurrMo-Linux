@@ -1131,6 +1131,218 @@ Item {
                                 }
                             }
 
+                            // Custom Exact FPS panel (visible when "Custom" is selected)
+                            Rectangle {
+                                id: customFpsBox
+                                Layout.fillWidth: true
+                                visible: vm.targetFpsPresetIndex === 4
+                                implicitHeight: customFpsCol.implicitHeight + 22
+                                radius: 18
+                                color: theme.surfaceContainer
+                                border.width: 1
+                                border.color: theme.withAlpha(theme.primary, 0.45)
+
+                                readonly property int liveCustomFps: vm.customFps
+                                onLiveCustomFpsChanged: {
+                                    if (!customFpsField.activeFocus) {
+                                        customFpsField.text = liveCustomFps.toString()
+                                        customFpsField.dirty = false
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    id: customFpsCol
+                                    anchors.fill: parent
+                                    anchors.margins: 12
+                                    spacing: 10
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 1
+                                            Text {
+                                                text: "Exact Output FPS"
+                                                font.family: theme.fontBody
+                                                font.weight: Font.Bold
+                                                font.pixelSize: 13
+                                                color: theme.inkOnSurface
+                                            }
+                                            Text {
+                                                text: "Match your display refresh (15\u2013360 fps)"
+                                                font.family: theme.fontBody
+                                                font.weight: Font.Medium
+                                                font.pixelSize: 11
+                                                color: theme.inkOnSurfaceVariant
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: 30
+                                            height: 30
+                                            radius: 10
+                                            color: decFpsMouse.containsMouse ? theme.primaryContainer : theme.surfaceContainerHigh
+                                            border.width: 1
+                                            border.color: theme.outlineVariant
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "\u2212"
+                                                font.family: theme.fontDisplay
+                                                font.weight: Font.Bold
+                                                font.pixelSize: 16
+                                                color: decFpsMouse.containsMouse ? theme.primary : theme.inkOnSurface
+                                            }
+                                            MouseArea {
+                                                id: decFpsMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    customFpsBox.forceActiveFocus()
+                                                    vm.setCustomFps(vm.customFps - 1)
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: 92
+                                            height: 32
+                                            radius: 11
+                                            color: theme.surface
+                                            border.width: customFpsField.activeFocus ? 1.5 : 1
+                                            border.color: customFpsField.activeFocus ? theme.primary : theme.outlineVariant
+
+                                            RowLayout {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 8
+                                                anchors.rightMargin: 8
+                                                spacing: 4
+
+                                                TextInput {
+                                                    id: customFpsField
+                                                    Layout.fillWidth: true
+                                                    verticalAlignment: TextInput.AlignVCenter
+                                                    horizontalAlignment: TextInput.AlignRight
+                                                    font.family: theme.fontBody
+                                                    font.weight: Font.Bold
+                                                    font.pixelSize: 14
+                                                    color: theme.inkOnSurface
+                                                    selectionColor: theme.primaryContainer
+                                                    selectedTextColor: theme.inkOnPrimaryContainer
+                                                    selectByMouse: true
+                                                    maximumLength: 8
+
+                                                    property bool dirty: false
+
+                                                    function commitFps() {
+                                                        if (dirty) {
+                                                            dirty = false
+                                                            vm.setCustomFpsInput(text)
+                                                        }
+                                                        text = vm.customFps.toString()
+                                                    }
+
+                                                    Component.onCompleted: text = vm.customFps.toString()
+                                                    onTextEdited: dirty = true
+                                                    onAccepted: {
+                                                        commitFps()
+                                                        customFpsBox.forceActiveFocus()
+                                                    }
+                                                    onEditingFinished: commitFps()
+                                                    onActiveFocusChanged: {
+                                                        if (activeFocus) {
+                                                            dirty = false
+                                                            selectAll()
+                                                        } else {
+                                                            commitFps()
+                                                        }
+                                                    }
+                                                    Keys.onEscapePressed: {
+                                                        dirty = false
+                                                        text = vm.customFps.toString()
+                                                        customFpsBox.forceActiveFocus()
+                                                    }
+                                                }
+
+                                                Text {
+                                                    text: "fps"
+                                                    font.family: theme.fontBody
+                                                    font.weight: Font.Bold
+                                                    font.pixelSize: 11
+                                                    color: theme.inkOnSurfaceVariant
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: 30
+                                            height: 30
+                                            radius: 10
+                                            color: incFpsMouse.containsMouse ? theme.primaryContainer : theme.surfaceContainerHigh
+                                            border.width: 1
+                                            border.color: theme.outlineVariant
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "+"
+                                                font.family: theme.fontDisplay
+                                                font.weight: Font.Bold
+                                                font.pixelSize: 16
+                                                color: incFpsMouse.containsMouse ? theme.primary : theme.inkOnSurface
+                                            }
+                                            MouseArea {
+                                                id: incFpsMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    customFpsBox.forceActiveFocus()
+                                                    vm.setCustomFps(vm.customFps + 1)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Flow {
+                                        Layout.fillWidth: true
+                                        spacing: 6
+
+                                        Repeater {
+                                            model: [48, 50, 75, 90, 144, 165, 180, 200, 300, 360]
+                                            delegate: Rectangle {
+                                                readonly property bool isChosen: vm.customFps === modelData
+                                                radius: height / 2
+                                                color: isChosen ? theme.primary : theme.surfaceContainerHigh
+                                                border.width: isChosen ? 0 : 1
+                                                border.color: theme.outlineVariant
+                                                implicitWidth: chipText.implicitWidth + 16
+                                                implicitHeight: chipText.implicitHeight + 8
+
+                                                Text {
+                                                    id: chipText
+                                                    anchors.centerIn: parent
+                                                    text: modelData + " fps"
+                                                    font.family: theme.fontBody
+                                                    font.weight: Font.Bold
+                                                    font.pixelSize: 11
+                                                    color: isChosen ? theme.inkOnPrimary : theme.inkOnSurface
+                                                }
+
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        customFpsBox.forceActiveFocus()
+                                                        vm.setCustomFps(modelData)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             HardwareStatusPill {
                                 Layout.fillWidth: true
                                 theme: root.theme

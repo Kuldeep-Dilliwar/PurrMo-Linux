@@ -55,6 +55,7 @@ class PurrMoViewModel : public QObject {
     Q_PROPERTY(int previewMode READ previewMode NOTIFY uiStateChanged)
 
     Q_PROPERTY(int resolvedTargetFps READ resolvedTargetFps NOTIFY uiStateChanged)
+    Q_PROPERTY(int customFps READ customFps NOTIFY uiStateChanged)
     Q_PROPERTY(int projectedOutWidth READ projectedOutWidth NOTIFY uiStateChanged)
     Q_PROPERTY(int projectedOutHeight READ projectedOutHeight NOTIFY uiStateChanged)
     Q_PROPERTY(int currentMaxHardwareFps READ currentMaxHardwareFps NOTIFY uiStateChanged)
@@ -124,6 +125,7 @@ public:
     int previewMode() const { return m_previewMode; }
 
     int resolvedTargetFps() const;
+    int customFps() const { return m_customFps; }
     int projectedOutWidth() const;
     int projectedOutHeight() const;
     int currentMaxHardwareFps() const;
@@ -157,6 +159,8 @@ public:
     Q_INVOKABLE void setTrimEndInput(const QString &text);
     Q_INVOKABLE void selectSpeedPreset(int index);
     Q_INVOKABLE void selectTargetFps(int index);
+    Q_INVOKABLE void setCustomFps(int fps);
+    Q_INVOKABLE void setCustomFpsInput(const QString &text);
     Q_INVOKABLE void selectSmoothnessPreset(int index);
     Q_INVOKABLE void selectOutputQuality(int index);
     Q_INVOKABLE void setMuteAudio(bool muted);
@@ -192,6 +196,7 @@ public:
     Q_INVOKABLE QString formatClipDate(qint64 createdAtMs) const;
 
     static std::optional<qint64> parseTrimTimestamp(const QString &text);
+    static std::optional<int> parseCustomFps(const QString &text);
 
 signals:
     void uiStateChanged();
@@ -232,6 +237,7 @@ private:
 
     SpeedPreset m_speedPreset = SpeedPreset::Quarter;
     TargetFpsPreset m_targetFpsPreset = TargetFpsPreset::MatchSource;
+    int m_customFps = 144;
     SmoothnessPreset m_smoothnessPreset = SmoothnessPreset::Balanced;
     OutputQualityPreset m_outputQuality = OutputQualityPreset::Original;
     bool m_muteAudio = true;

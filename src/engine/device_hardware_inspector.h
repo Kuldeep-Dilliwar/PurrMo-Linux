@@ -61,7 +61,8 @@ public:
     static int cappedFpsForPreset(
         TargetFpsPreset preset,
         int sourceFps,
-        int maxHardwareFps);
+        int maxHardwareFps,
+        int customFps = 144);
 
 private:
     static DeviceHardwareProfile probeDeviceHardware();

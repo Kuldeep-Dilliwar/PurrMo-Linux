@@ -35,6 +35,7 @@ EnqueueOutcome RenderController::enqueueRender(const RenderJobRequest &request) 
     job.smoothnessPreset = request.smoothnessPreset;
     job.outputQuality = request.outputQuality;
     job.targetFpsPreset = request.targetFpsPreset;
+    job.customFps = request.customFps;
     job.muteAudio = request.muteAudio;
     job.previewThumbPath = request.previewThumbPath;
 
@@ -279,6 +280,7 @@ void RenderController::executeSingleJob(const QueuedRenderJob &job) {
     req.smoothnessPreset = job.smoothnessPreset;
     req.outputQuality = job.outputQuality;
     req.targetFpsPreset = job.targetFpsPreset;
+    req.customFps = job.customFps;
     req.muteAudio = job.muteAudio;
 
     QString errMsg;

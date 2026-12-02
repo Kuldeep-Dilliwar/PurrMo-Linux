@@ -70,7 +70,8 @@ enum class TargetFpsPreset {
     MatchSource = 0,
     Fps60 = 1,
     Fps120 = 2,
-    Fps240 = 3
+    Fps240 = 3,
+    Custom = 4
 };
 
 struct TargetFpsInfo {
@@ -90,14 +91,26 @@ inline TargetFpsInfo targetFpsInfo(TargetFpsPreset preset) {
         return {preset, 120, QStringLiteral("120 fps"), QStringLiteral("Purr")};
     case TargetFpsPreset::Fps240:
         return {preset, 240, QStringLiteral("240 fps"), QStringLiteral("Zoomies")};
+    case TargetFpsPreset::Custom:
+        return {preset, 144, QStringLiteral("Custom"), QStringLiteral("Any FPS")};
     }
     return {TargetFpsPreset::MatchSource, 0, QStringLiteral("Match"), QStringLiteral("Native FPS")};
 }
 
-inline int resolveTargetFps(TargetFpsPreset preset, int sourceFps, int maxHardwareFps = 240) {
-    const int safeSource = std::clamp(sourceFps, 15, 240);
-    const int desired = (preset == TargetFpsPreset::MatchSource) ? safeSource : targetFpsInfo(preset).targetFps;
-    return std::clamp(desired, 15, std::max(30, maxHardwareFps));
+inline int resolveTargetFps(
+    TargetFpsPreset preset,
+    int sourceFps,
+    int maxHardwareFps = 360,
+    int customFps = 144) {
+    const int safeSource = std::clamp(sourceFps, 15, 360);
+    const int safeCap = std::clamp(maxHardwareFps, 24, 360);
+    int desired = safeSource;
+    if (preset == TargetFpsPreset::Custom) {
+        desired = std::clamp(customFps, 15, 360);
+    } else if (preset != TargetFpsPreset::MatchSource) {
+        desired = targetFpsInfo(preset).targetFps;
+    }
+    return std::clamp(desired, 15, safeCap);
 }
 
 enum class SmoothnessPreset {
@@ -269,6 +282,7 @@ struct QueuedRenderJob {
     SmoothnessPreset smoothnessPreset = SmoothnessPreset::Balanced;
     OutputQualityPreset outputQuality = OutputQualityPreset::Original;
     TargetFpsPreset targetFpsPreset = TargetFpsPreset::MatchSource;
+    int customFps = 144;
     bool muteAudio = true;
     QString previewThumbPath;
 

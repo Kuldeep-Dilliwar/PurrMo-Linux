@@ -194,6 +194,8 @@ private slots:
 
         QCOMPARE(FrameRateScheduler::resolveSafeOutputFps(30, TargetFpsPreset::Fps240, 120), 120);
         QCOMPARE(FrameRateScheduler::resolveSafeOutputFps(30, TargetFpsPreset::Fps240, 240), 240);
+        QCOMPARE(FrameRateScheduler::resolveSafeOutputFps(30, TargetFpsPreset::Custom, 240, 144), 144);
+        QCOMPARE(FrameRateScheduler::resolveSafeOutputFps(30, TargetFpsPreset::Custom, 120, 144), 120);
 
         QCOMPARE(badgeLabelForClip(1.0f, 60), QString("60fps"));
         QCOMPARE(badgeLabelForClip(0.25f, 30), QString("0.25x"));
@@ -610,6 +612,8 @@ private slots:
         // Load sample cat clip via ViewModel and verify UI switches cleanly to Editor
         vm.loadSampleCatClip();
         QTRY_VERIFY_WITH_TIMEOUT(vm.hasSourceVideo(), 10000);
+        vm.selectTargetFps(4);
+        vm.setCustomFps(144);
         QTest::qWait(250);
         if (!shotDir.isEmpty()) {
             win->grabWindow().save(QDir(shotDir).filePath(QStringLiteral("02_editor_light.png")));
@@ -842,6 +846,72 @@ private slots:
             QCOMPARE(sCount, 2);
             QVERIFY(subPkts >= 2);
         }
+    }
+
+    // 13. Custom Exact FPS Parsing, ViewModel State & Real 144fps Render
+    void customExactFpsViewModelAndEndToEnd144Fps() {
+        QCOMPARE(PurrMoViewModel::parseCustomFps(QStringLiteral("144")).value(), 144);
+        QCOMPARE(PurrMoViewModel::parseCustomFps(QStringLiteral("144fps")).value(), 144);
+        QCOMPARE(PurrMoViewModel::parseCustomFps(QStringLiteral(" 165 hz ")).value(), 165);
+        QCOMPARE(PurrMoViewModel::parseCustomFps(QStringLiteral("5")).value(), 15);
+        QCOMPARE(PurrMoViewModel::parseCustomFps(QStringLiteral("500")).value(), 360);
+        QVERIFY(!PurrMoViewModel::parseCustomFps(QStringLiteral("")).has_value());
+        QVERIFY(!PurrMoViewModel::parseCustomFps(QStringLiteral("-10")).has_value());
+        QVERIFY(!PurrMoViewModel::parseCustomFps(QStringLiteral("abc")).has_value());
+
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ClipRepository repo(tempDir.filePath("custom_fps.db"));
+        RenderController ctrl(&repo);
+        PortalFilePicker picker;
+        PurrMoViewModel vm(&repo, &ctrl, &picker);
+
+        const QString samplePath = SampleCatClipGenerator::getOrCreateSampleClip(tempDir.path());
+        QVERIFY(QFileInfo::exists(samplePath));
+        vm.loadVideoFromPathOrUrl(samplePath);
+        QTRY_VERIFY_WITH_TIMEOUT(vm.hasSourceVideo(), 10000);
+
+        QCOMPARE(vm.fpsPresetInfos().size(), 5);
+        vm.setCustomFpsInput(QStringLiteral("144fps"));
+        QCOMPARE(vm.targetFpsPresetIndex(), 4);
+        QCOMPARE(vm.customFps(), 144);
+        QCOMPARE(vm.resolvedTargetFps(), 144);
+
+        const VideoMetadata meta = MediaExportHelper::inspectVideo(samplePath, tempDir.path());
+        ProcessVideoRequest req;
+        req.inputPath = samplePath;
+        req.outputFilePath = tempDir.filePath("out_144fps.mp4");
+        req.thumbnailFilePath = tempDir.filePath("out_144fps.jpg");
+        req.tempDir = tempDir.path();
+        req.trimStartMs = 0;
+        req.trimEndMs = meta.durationMs;
+        req.speedPreset = SpeedPreset::NormalBoost;
+        req.smoothnessPreset = SmoothnessPreset::Fast;
+        req.outputQuality = OutputQualityPreset::Original;
+        req.targetFpsPreset = TargetFpsPreset::Custom;
+        req.customFps = 144;
+        req.muteAudio = true;
+
+        std::atomic<bool> cancelled{false};
+        QString err;
+        const RenderResult res = SlowMoVideoProcessor::processVideo(req, cancelled, nullptr, &err);
+        QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
+        QCOMPARE(res.fps, 144);
+        QCOMPARE(res.requestedFps, 144);
+
+        const VideoMetadata outMeta = MediaExportHelper::inspectVideo(res.outputFilePath, tempDir.path());
+        QCOMPARE(outMeta.fps, 144);
+
+        // Verify AVStream exact avg_frame_rate == 144/1 and ~288 output frames for 2s 1x boost
+        AVFormatContext *fmt = nullptr;
+        QVERIFY(avformat_open_input(&fmt, res.outputFilePath.toUtf8().constData(), nullptr, nullptr) >= 0);
+        QVERIFY(avformat_find_stream_info(fmt, nullptr) >= 0);
+        const int vIdx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        QVERIFY(vIdx >= 0);
+        AVStream *vSt = fmt->streams[vIdx];
+        QVERIFY(std::abs(av_q2d(vSt->avg_frame_rate) - 144.0) < 0.5);
+        QVERIFY(res.totalOutputFrames >= 260 && res.totalOutputFrames <= 310);
+        avformat_close_input(&fmt);
     }
 };
 

@@ -21,6 +21,7 @@ struct RenderJobRequest {
     SmoothnessPreset smoothnessPreset = SmoothnessPreset::Balanced;
     OutputQualityPreset outputQuality = OutputQualityPreset::Original;
     TargetFpsPreset targetFpsPreset = TargetFpsPreset::MatchSource;
+    int customFps = 144;
     bool muteAudio = true;
     QString previewThumbPath;
 };

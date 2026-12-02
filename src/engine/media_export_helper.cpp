@@ -191,7 +191,7 @@ VideoMetadata MediaExportHelper::inspectVideo(const QString &filePath, const QSt
 
     AVRational rate = av_guess_frame_rate(fmtCtx, vStream, nullptr);
     if (rate.num > 0 && rate.den > 0) {
-        meta.fps = std::clamp(static_cast<int>(std::llround(av_q2d(rate))), 15, 240);
+        meta.fps = std::clamp(static_cast<int>(std::llround(av_q2d(rate))), 15, 360);
     } else {
         meta.fps = 30;
     }

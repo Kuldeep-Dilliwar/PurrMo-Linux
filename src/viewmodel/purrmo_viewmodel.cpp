@@ -92,7 +92,7 @@ qint64 PurrMoViewModel::projectedOutputDurationMs() const {
 
 int PurrMoViewModel::resolvedTargetFps() const {
     const int srcFps = m_sourceVideo.isValid() ? m_sourceVideo.fps : 30;
-    return resolveTargetFps(m_targetFpsPreset, srcFps);
+    return resolveTargetFps(m_targetFpsPreset, srcFps, currentMaxHardwareFps(), m_customFps);
 }
 
 int PurrMoViewModel::projectedOutWidth() const {
@@ -110,7 +110,7 @@ int PurrMoViewModel::projectedOutHeight() const {
 }
 
 int PurrMoViewModel::currentMaxHardwareFps() const {
-    if (!m_hasHardwareProfile) return 240;
+    if (!m_hasHardwareProfile) return 360;
     return m_hardwareProfile.maxFpsForDimensions(projectedOutWidth(), projectedOutHeight());
 }
 
@@ -285,13 +285,14 @@ QVariantList PurrMoViewModel::fpsPresetInfos() const {
         TargetFpsPreset::Fps60,
         TargetFpsPreset::Fps120,
         TargetFpsPreset::Fps240,
+        TargetFpsPreset::Custom,
     };
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         const auto p = presets[i];
         const auto info = targetFpsInfo(p);
         const int cappedAt = m_hasHardwareProfile
-                                 ? DeviceHardwareInspector::cappedFpsForPreset(p, srcFps, maxHw)
+                                 ? DeviceHardwareInspector::cappedFpsForPreset(p, srcFps, maxHw, m_customFps)
                                  : 0;
         const bool isCapped = cappedAt > 0;
         QString subtitle;
@@ -299,12 +300,15 @@ QVariantList PurrMoViewModel::fpsPresetInfos() const {
             subtitle = QStringLiteral("Cap %1").arg(cappedAt);
         } else if (p == TargetFpsPreset::MatchSource) {
             subtitle = QStringLiteral("%1 fps").arg(srcFps);
+        } else if (p == TargetFpsPreset::Custom) {
+            subtitle = QStringLiteral("%1 fps").arg(m_customFps);
         } else {
             subtitle = info.cuteHint;
         }
 
         QString iconName;
-        if (isCapped || p == TargetFpsPreset::Fps60) iconName = QStringLiteral("Pets");
+        if (p == TargetFpsPreset::Custom) iconName = QStringLiteral("Tune");
+        else if (isCapped || p == TargetFpsPreset::Fps60) iconName = QStringLiteral("Pets");
         else if (p == TargetFpsPreset::Fps120) iconName = QStringLiteral("AutoAwesome");
         else if (p == TargetFpsPreset::Fps240) iconName = QStringLiteral("Bolt");
 
@@ -333,7 +337,10 @@ QVariantMap PurrMoViewModel::queueSnapshot() const {
         jm.insert(QStringLiteral("jobId"), j.jobId);
         jm.insert(QStringLiteral("displayName"), j.displayName);
         jm.insert(QStringLiteral("speedLabel"), speedPresetInfo(j.speedPreset).label);
-        jm.insert(QStringLiteral("fpsLabel"), targetFpsInfo(j.targetFpsPreset).displayName);
+        jm.insert(QStringLiteral("fpsLabel"),
+                  j.targetFpsPreset == TargetFpsPreset::Custom
+                      ? QStringLiteral("%1 fps").arg(j.customFps)
+                      : targetFpsInfo(j.targetFpsPreset).displayName);
         jm.insert(QStringLiteral("qualityLabel"), outputQualityInfo(j.outputQuality).displayName);
         jm.insert(QStringLiteral("trimmedDurationMs"), j.trimmedDurationMs());
         jm.insert(QStringLiteral("projectedOutputDurationMs"), j.projectedOutputDurationMs());
@@ -531,7 +538,7 @@ void PurrMoViewModel::selectSpeedPreset(int index) {
 }
 
 void PurrMoViewModel::selectTargetFps(int index) {
-    if (index < 0 || index > 3) return;
+    if (index < 0 || index > 4) return;
     if (m_renderController) m_renderController->resetIfNotRendering();
     const auto preset = static_cast<TargetFpsPreset>(index);
     if (preset == TargetFpsPreset::MatchSource && speedPresetInfo(m_speedPreset).isFpsBoostOnly) {
@@ -539,6 +546,22 @@ void PurrMoViewModel::selectTargetFps(int index) {
     }
     m_targetFpsPreset = preset;
     emit uiStateChanged();
+}
+
+void PurrMoViewModel::setCustomFps(int fps) {
+    if (m_renderController) m_renderController->resetIfNotRendering();
+    m_customFps = std::clamp(fps, 15, 360);
+    m_targetFpsPreset = TargetFpsPreset::Custom;
+    emit uiStateChanged();
+}
+
+void PurrMoViewModel::setCustomFpsInput(const QString &text) {
+    const auto parsed = parseCustomFps(text);
+    if (!parsed.has_value()) {
+        emit uiStateChanged();
+        return;
+    }
+    setCustomFps(*parsed);
 }
 
 void PurrMoViewModel::selectSmoothnessPreset(int index) {
@@ -589,6 +612,7 @@ void PurrMoViewModel::startRender() {
     req.smoothnessPreset = m_smoothnessPreset;
     req.outputQuality = m_outputQuality;
     req.targetFpsPreset = m_targetFpsPreset;
+    req.customFps = m_customFps;
     req.muteAudio = m_muteAudio || !m_sourceVideo.hasAudio;
     req.previewThumbPath = m_sourceVideo.filmstripThumbPaths.isEmpty()
                                ? QString()
@@ -816,6 +840,21 @@ std::optional<qint64> PurrMoViewModel::parseTrimTimestamp(const QString &text) {
         return hrs * 3'600'000LL + mins * 60'000LL + std::llround(secs * 1000.0);
     }
     return std::nullopt;
+}
+
+std::optional<int> PurrMoViewModel::parseCustomFps(const QString &text) {
+    QString s = text.trimmed();
+    if (s.endsWith(QStringLiteral("fps"), Qt::CaseInsensitive)) {
+        s.chop(3);
+    } else if (s.endsWith(QStringLiteral("hz"), Qt::CaseInsensitive)) {
+        s.chop(2);
+    }
+    s = s.trimmed();
+    if (s.isEmpty()) return std::nullopt;
+    bool ok = false;
+    const double val = s.toDouble(&ok);
+    if (!ok || !std::isfinite(val) || val <= 0.0) return std::nullopt;
+    return std::clamp(static_cast<int>(std::llround(val)), 15, 360);
 }
 
 QString PurrMoViewModel::formatClipDate(qint64 createdAtMs) const {

@@ -209,10 +209,11 @@ QString DeviceHardwareInspector::formatResolutionShortLabel(int width, int heigh
 int DeviceHardwareInspector::cappedFpsForPreset(
     TargetFpsPreset preset,
     int sourceFps,
-    int maxHardwareFps) {
+    int maxHardwareFps,
+    int customFps) {
     if (preset == TargetFpsPreset::MatchSource) return 0;
-    const int desired = resolveTargetFps(preset, sourceFps, 240);
-    const int safeCap = std::clamp(maxHardwareFps, 24, 240);
+    const int desired = resolveTargetFps(preset, sourceFps, 360, customFps);
+    const int safeCap = std::clamp(maxHardwareFps, 24, 360);
     return (desired > safeCap) ? safeCap : 0;
 }
 
@@ -395,7 +396,8 @@ DeviceHardwareProfile DeviceHardwareInspector::probeDeviceHardware() {
     }
 
     // 2. H.264 Video Encoder probing (NVENC -> VA-API AMD/Intel -> Intel QSV -> Software libx264)
-    const bool nvenc720_240 = testNvencOpen(1280, 720, 240);
+    const bool nvenc720_360 = testNvencOpen(1280, 720, 360);
+    const bool nvenc720_240 = nvenc720_360 || testNvencOpen(1280, 720, 240);
     const bool nvencAny = nvenc720_240 || testNvencOpen(1280, 720, 60);
 
     if (nvencAny) {
@@ -408,9 +410,9 @@ DeviceHardwareProfile DeviceHardwareInspector::probeDeviceHardware() {
         p.encoderAcceleration = AccelerationMode::Hardware;
         p.maxSupportedWidth = nvenc4k_60 ? 4096 : 1920;
         p.maxSupportedHeight = nvenc4k_60 ? 4096 : 1080;
-        p.overallMaxFps = 240;
+        p.overallMaxFps = nvenc720_360 ? 360 : (nvenc720_240 ? 240 : 120);
 
-        p.tier720p = {ResolutionTier::Hd720, QStringLiteral("720p HD"), QStringLiteral("720p"), 1280, 720, true, nvenc720_240 ? 240 : 120};
+        p.tier720p = {ResolutionTier::Hd720, QStringLiteral("720p HD"), QStringLiteral("720p"), 1280, 720, true, nvenc720_360 ? 360 : (nvenc720_240 ? 240 : 120)};
         p.tier1080p = {ResolutionTier::Fhd1080, QStringLiteral("1080p Full HD"), QStringLiteral("1080p"), 1920, 1080, true, nvenc1080_240 ? 240 : 120};
         p.tier4k = {ResolutionTier::Uhd4k, QStringLiteral("4K UHD"), QStringLiteral("4K"), 3840, 2160, nvenc4k_60, nvenc4k_240 ? 240 : (nvenc4k_60 ? 60 : 0)};
         return p;
@@ -422,7 +424,8 @@ DeviceHardwareProfile DeviceHardwareInspector::probeDeviceHardware() {
         const QString renderName = vaapiNode.section(QLatin1Char('/'), -1);
         const QString vendorHex = readDrmRenderVendorHex(renderName);
 
-        const bool va720_240 = testVaapiOpen(vaapiNode, 1280, 720, 240);
+        const bool va720_360 = testVaapiOpen(vaapiNode, 1280, 720, 360);
+        const bool va720_240 = va720_360 || testVaapiOpen(vaapiNode, 1280, 720, 240);
         const bool va1080_240 = testVaapiOpen(vaapiNode, 1920, 1080, 240);
         const bool va1080_120 = va1080_240 || testVaapiOpen(vaapiNode, 1920, 1080, 120);
         const bool va4k_240 = testVaapiOpen(vaapiNode, 3840, 2160, 240);
@@ -433,9 +436,9 @@ DeviceHardwareProfile DeviceHardwareInspector::probeDeviceHardware() {
         p.encoderAcceleration = AccelerationMode::Hardware;
         p.maxSupportedWidth = va4k_60 ? 4096 : 1920;
         p.maxSupportedHeight = va4k_60 ? 4096 : 1080;
-        p.overallMaxFps = va720_240 ? 240 : 120;
+        p.overallMaxFps = va720_360 ? 360 : (va720_240 ? 240 : 120);
 
-        p.tier720p = {ResolutionTier::Hd720, QStringLiteral("720p HD"), QStringLiteral("720p"), 1280, 720, true, va720_240 ? 240 : 120};
+        p.tier720p = {ResolutionTier::Hd720, QStringLiteral("720p HD"), QStringLiteral("720p"), 1280, 720, true, va720_360 ? 360 : (va720_240 ? 240 : 120)};
         p.tier1080p = {ResolutionTier::Fhd1080, QStringLiteral("1080p Full HD"), QStringLiteral("1080p"), 1920, 1080, true, va1080_240 ? 240 : (va1080_120 ? 120 : 60)};
         p.tier4k = {ResolutionTier::Uhd4k, QStringLiteral("4K UHD"), QStringLiteral("4K"), 3840, 2160, va4k_60, va4k_240 ? 240 : (va4k_60 ? 60 : 0)};
         return p;
