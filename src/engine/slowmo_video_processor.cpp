@@ -128,236 +128,380 @@ enum class ActiveEncoderPath {
     Libx264
 };
 
-struct AudioPacketBuffer {
+struct PreparedPacket {
     std::vector<uint8_t> data;
     qint64 ptsUs = 0;
     qint64 durationUs = 0;
     bool isKey = false;
 };
 
-bool muxVideoWithPassthroughAudio(
-    const QString &originalPath,
-    const QString &videoOnlyPath,
-    const QString &finalOutputPath,
-    qint64 videoOriginPtsUs,
-    qint64 actualVideoDurationUs,
-    std::atomic<bool> &isCancelled,
-    const std::function<void(float)> &onAudioProgress) {
-    AVFormatContext *vFmt = nullptr;
-    AVFormatContext *aFmt = nullptr;
-    AVFormatContext *outFmt = nullptr;
-    AVPacket *pkt = av_packet_alloc();
-    bool ok = false;
+constexpr const char *kDefaultAssHeader =
+    "[Script Info]\n"
+    "ScriptType: v4.00+\n"
+    "PlayResX: 384\n"
+    "PlayResY: 288\n\n"
+    "[V4+ Styles]\n"
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+    "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+    "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+    "Style: Default,Arial,18,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,0\n\n"
+    "[Events]\n"
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
 
-    auto cleanup = [&]() {
-        av_packet_free(&pkt);
-        if (outFmt) {
-            if (!(outFmt->oformat->flags & AVFMT_NOFILE) && outFmt->pb) {
-                avio_closep(&outFmt->pb);
-            }
-            avformat_free_context(outFmt);
-        }
-        if (vFmt) avformat_close_input(&vFmt);
-        if (aFmt) avformat_close_input(&aFmt);
-    };
-
-    if (avformat_open_input(&vFmt, videoOnlyPath.toUtf8().constData(), nullptr, nullptr) < 0 ||
-        avformat_find_stream_info(vFmt, nullptr) < 0) {
-        cleanup();
-        return false;
-    }
-    const int vIdx = av_find_best_stream(vFmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-    if (vIdx < 0) {
-        cleanup();
-        return false;
-    }
-
-    if (avformat_open_input(&aFmt, originalPath.toUtf8().constData(), nullptr, nullptr) < 0 ||
-        avformat_find_stream_info(aFmt, nullptr) < 0) {
-        cleanup();
-        return false;
-    }
-    const int aIdx = av_find_best_stream(aFmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
-    if (aIdx < 0) {
-        cleanup();
-        return false;
-    }
-
-    AVStream *inVStream = vFmt->streams[vIdx];
-    AVStream *inAStream = aFmt->streams[aIdx];
-
-    if (avformat_alloc_output_context2(&outFmt, nullptr, "mp4", finalOutputPath.toUtf8().constData()) < 0 || !outFmt) {
-        cleanup();
-        return false;
-    }
-
-    // Verify MP4 container supports input audio codec directly for bit-exact passthrough
-    const bool mp4SupportsAudio = (inAStream->codecpar->codec_id == AV_CODEC_ID_AAC ||
-                                   inAStream->codecpar->codec_id == AV_CODEC_ID_MP3 ||
-                                   inAStream->codecpar->codec_id == AV_CODEC_ID_AC3 ||
-                                   inAStream->codecpar->codec_id == AV_CODEC_ID_EAC3);
-    if (!mp4SupportsAudio) {
-        cleanup();
-        return false;
-    }
-
-    if (videoOriginPtsUs > 0) {
-        const int64_t seekTs = av_rescale_q(videoOriginPtsUs, AVRational{1, AV_TIME_BASE}, inAStream->time_base);
-        av_seek_frame(aFmt, aIdx, seekTs, AVSEEK_FLAG_BACKWARD);
-    }
-
-    std::vector<AudioPacketBuffer> audioPackets;
-    qint64 lastAudioPtsUs = -1;
-    const qint64 maxSourceAudioPtsUs = videoOriginPtsUs + actualVideoDurationUs + 25'000;
-
-    while (av_read_frame(aFmt, pkt) >= 0) {
-        if (isCancelled.load()) {
-            av_packet_unref(pkt);
-            cleanup();
-            return false;
-        }
-        if (pkt->stream_index == aIdx) {
-            const qint64 rawPts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
-            const qint64 sampleTimeUs = (rawPts != AV_NOPTS_VALUE)
-                                            ? av_rescale_q(rawPts, inAStream->time_base, AVRational{1, AV_TIME_BASE})
-                                            : 0;
-            if (sampleTimeUs > maxSourceAudioPtsUs) {
-                av_packet_unref(pkt);
-                break;
-            }
-            auto shifted = FrameRateScheduler::shiftPassthroughAudioPtsUs(
-                sampleTimeUs, videoOriginPtsUs, actualVideoDurationUs, lastAudioPtsUs);
-            if (shifted.has_value() && pkt->size > 0) {
-                lastAudioPtsUs = *shifted;
-                AudioPacketBuffer buf;
-                buf.data.assign(pkt->data, pkt->data + pkt->size);
-                buf.ptsUs = *shifted;
-                buf.durationUs = (pkt->duration > 0)
-                                     ? av_rescale_q(pkt->duration, inAStream->time_base, AVRational{1, AV_TIME_BASE})
-                                     : 0;
-                buf.isKey = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
-                audioPackets.push_back(std::move(buf));
-            }
-        }
-        av_packet_unref(pkt);
-    }
-
-    if (audioPackets.empty()) {
-        cleanup();
-        return false;
-    }
-    if (onAudioProgress) onAudioProgress(0.45f);
-
-    AVStream *outVStream = avformat_new_stream(outFmt, nullptr);
-    AVStream *outAStream = avformat_new_stream(outFmt, nullptr);
-    if (!outVStream || !outAStream) {
-        cleanup();
-        return false;
-    }
-    avcodec_parameters_copy(outVStream->codecpar, inVStream->codecpar);
-    outVStream->codecpar->codec_tag = 0;
-    outVStream->time_base = inVStream->time_base;
-
-    avcodec_parameters_copy(outAStream->codecpar, inAStream->codecpar);
-    outAStream->codecpar->codec_tag = 0;
-    outAStream->time_base = AVRational{1, AV_TIME_BASE};
-
-    if (!(outFmt->oformat->flags & AVFMT_NOFILE)) {
-        if (avio_open(&outFmt->pb, finalOutputPath.toUtf8().constData(), AVIO_FLAG_WRITE) < 0) {
-            cleanup();
-            return false;
-        }
-    }
-    AVDictionary *muxOpts = nullptr;
-    av_dict_set(&muxOpts, "movflags", "+faststart", 0);
-    if (avformat_write_header(outFmt, &muxOpts) < 0) {
-        av_dict_free(&muxOpts);
-        cleanup();
-        return false;
-    }
-    av_dict_free(&muxOpts);
-
-    // Interleave video & audio packets
-    size_t audioIdx = 0;
-    bool videoDone = false;
-    bool hasPendingVideo = false;
-    AVPacket *vPkt = av_packet_alloc();
-
-    auto readNextVideo = [&]() {
-        while (!videoDone) {
-            if (av_read_frame(vFmt, vPkt) < 0) {
-                videoDone = true;
-                return;
-            }
-            if (vPkt->stream_index == vIdx) {
-                hasPendingVideo = true;
-                return;
-            }
-            av_packet_unref(vPkt);
-        }
-    };
-
-    readNextVideo();
-    int vWritten = 0;
-    int aWritten = 0;
-    qint64 lastVOutPts = -1;
-
-    while (hasPendingVideo || audioIdx < audioPackets.size()) {
-        if (isCancelled.load()) {
-            av_packet_free(&vPkt);
-            cleanup();
-            return false;
-        }
-        qint64 nextVideoUs = std::numeric_limits<qint64>::max();
-        if (hasPendingVideo) {
-            const qint64 ts = (vPkt->pts != AV_NOPTS_VALUE) ? vPkt->pts : vPkt->dts;
-            nextVideoUs = (ts != AV_NOPTS_VALUE)
-                              ? av_rescale_q(ts, inVStream->time_base, AVRational{1, AV_TIME_BASE})
-                              : 0;
-        }
-        const qint64 nextAudioUs = (audioIdx < audioPackets.size())
-                                       ? audioPackets[audioIdx].ptsUs
-                                       : std::numeric_limits<qint64>::max();
-
-        if (hasPendingVideo && nextVideoUs <= nextAudioUs) {
-            const qint64 safePts = std::max<qint64>(nextVideoUs, lastVOutPts < 0 ? 0 : lastVOutPts + 1);
-            lastVOutPts = safePts;
-            vPkt->pts = av_rescale_q(safePts, AVRational{1, AV_TIME_BASE}, outVStream->time_base);
-            vPkt->dts = vPkt->pts;
-            vPkt->duration = av_rescale_q(vPkt->duration, inVStream->time_base, outVStream->time_base);
-            vPkt->stream_index = outVStream->index;
-            av_interleaved_write_frame(outFmt, vPkt);
-            av_packet_unref(vPkt);
-            hasPendingVideo = false;
-            vWritten++;
-            readNextVideo();
-        } else if (audioIdx < audioPackets.size()) {
-            const auto &ab = audioPackets[audioIdx++];
-            av_new_packet(pkt, static_cast<int>(ab.data.size()));
-            std::memcpy(pkt->data, ab.data.data(), ab.data.size());
-            pkt->pts = av_rescale_q(ab.ptsUs, AVRational{1, AV_TIME_BASE}, outAStream->time_base);
-            pkt->dts = pkt->pts;
-            pkt->duration = av_rescale_q(ab.durationUs, AVRational{1, AV_TIME_BASE}, outAStream->time_base);
-            pkt->flags = ab.isKey ? AV_PKT_FLAG_KEY : 0;
-            pkt->stream_index = outAStream->index;
-            av_interleaved_write_frame(outFmt, pkt);
-            av_packet_unref(pkt);
-            aWritten++;
-        }
-    }
-    av_packet_free(&vPkt);
-
-    if (vWritten > 0 && aWritten > 0) {
-        av_write_trailer(outFmt);
-        if (onAudioProgress) onAudioProgress(1.0f);
-        ok = true;
-    }
-
-    cleanup();
-    return ok;
+bool isMp4PassthroughAudioCodec(AVCodecID id) {
+    return id == AV_CODEC_ID_AAC ||
+           id == AV_CODEC_ID_MP3 ||
+           id == AV_CODEC_ID_AC3 ||
+           id == AV_CODEC_ID_EAC3 ||
+           id == AV_CODEC_ID_ALAC;
 }
 
-bool muxVideoWithSlowMoAudio(
+bool isTextSubtitleCodec(AVCodecID id) {
+    if (id == AV_CODEC_ID_MOV_TEXT ||
+        id == AV_CODEC_ID_SUBRIP ||
+        id == AV_CODEC_ID_SRT ||
+        id == AV_CODEC_ID_ASS ||
+        id == AV_CODEC_ID_SSA ||
+        id == AV_CODEC_ID_WEBVTT ||
+        id == AV_CODEC_ID_TEXT) {
+        return true;
+    }
+    if (const AVCodecDescriptor *desc = avcodec_descriptor_get(id)) {
+        return (desc->props & AV_CODEC_PROP_TEXT_SUB) != 0;
+    }
+    return false;
+}
+
+void copyStreamMetadataAndDisposition(AVStream *dst, const AVStream *src, const char *defaultHandler) {
+    if (!dst || !src) return;
+    dst->disposition = src->disposition;
+    const char *keys[] = {"language", "title", "handler_name"};
+    for (const char *k : keys) {
+        if (const AVDictionaryEntry *e = av_dict_get(src->metadata, k, nullptr, 0)) {
+            av_dict_set(&dst->metadata, k, e->value, 0);
+        }
+    }
+    if (!av_dict_get(dst->metadata, "handler_name", nullptr, 0) && defaultHandler) {
+        av_dict_set(&dst->metadata, "handler_name", defaultHandler, 0);
+    }
+}
+
+struct MuxTrackState {
+    enum class Kind {
+        AudioPassthrough,
+        AudioEncode,
+        SubtitleToMovText
+    };
+
+    int srcStreamIndex = -1;
+    AVStream *inStream = nullptr;
+    Kind kind = Kind::AudioPassthrough;
+    AVCodecParameters *outParams = nullptr;
+    AVRational outPreferredTimeBase{1, AV_TIME_BASE};
+    const char *handlerName = "SoundHandler";
+
+    // Runtime decoders/encoders (released once track packets are gathered)
+    AVCodecContext *dec = nullptr;
+    AVCodecContext *enc = nullptr;
+    SwrContext *swrToS16 = nullptr;
+    SwrContext *swrToFltp = nullptr;
+    AVFrame *decFrame = nullptr;
+    AVFrame *encAudioFrame = nullptr;
+
+    // Audio passthrough / transcode state
+    qint64 lastAudioPtsUs = -1;
+    int sampleRate = 48000;
+    int channels = 2;
+    int encFrameSize = 1024;
+    double srcStepPerOutFrame = 1.0;
+    double readPosInBuf = 0.0;
+    qint64 totalOutAudioFrames = 0;
+    qint64 maxOutAudioFrames = 0;
+    qint64 nextEncAudioPtsSamples = 0;
+    std::vector<int16_t> pcmBuf;
+    size_t pcmHeadFrames = 0;
+    std::vector<int16_t> outS16Chunk;
+
+    std::vector<PreparedPacket> packets;
+    size_t muxCursor = 0;
+    AVStream *outStream = nullptr;
+    qint64 lastOutPts = -1;
+
+    MuxTrackState() = default;
+    MuxTrackState(const MuxTrackState &) = delete;
+    MuxTrackState &operator=(const MuxTrackState &) = delete;
+    MuxTrackState(MuxTrackState &&other) noexcept { *this = std::move(other); }
+    MuxTrackState &operator=(MuxTrackState &&other) noexcept {
+        if (this == &other) return *this;
+        releaseCodecs();
+        if (outParams) avcodec_parameters_free(&outParams);
+        srcStreamIndex = other.srcStreamIndex;
+        inStream = other.inStream;
+        kind = other.kind;
+        outParams = other.outParams;
+        other.outParams = nullptr;
+        outPreferredTimeBase = other.outPreferredTimeBase;
+        handlerName = other.handlerName;
+        dec = other.dec; other.dec = nullptr;
+        enc = other.enc; other.enc = nullptr;
+        swrToS16 = other.swrToS16; other.swrToS16 = nullptr;
+        swrToFltp = other.swrToFltp; other.swrToFltp = nullptr;
+        decFrame = other.decFrame; other.decFrame = nullptr;
+        encAudioFrame = other.encAudioFrame; other.encAudioFrame = nullptr;
+        lastAudioPtsUs = other.lastAudioPtsUs;
+        sampleRate = other.sampleRate;
+        channels = other.channels;
+        encFrameSize = other.encFrameSize;
+        srcStepPerOutFrame = other.srcStepPerOutFrame;
+        readPosInBuf = other.readPosInBuf;
+        totalOutAudioFrames = other.totalOutAudioFrames;
+        maxOutAudioFrames = other.maxOutAudioFrames;
+        nextEncAudioPtsSamples = other.nextEncAudioPtsSamples;
+        pcmBuf = std::move(other.pcmBuf);
+        pcmHeadFrames = other.pcmHeadFrames;
+        outS16Chunk = std::move(other.outS16Chunk);
+        packets = std::move(other.packets);
+        muxCursor = other.muxCursor;
+        outStream = other.outStream;
+        lastOutPts = other.lastOutPts;
+        return *this;
+    }
+
+    ~MuxTrackState() {
+        releaseCodecs();
+        if (outParams) avcodec_parameters_free(&outParams);
+    }
+
+    void releaseCodecs() {
+        av_frame_free(&decFrame);
+        av_frame_free(&encAudioFrame);
+        swr_free(&swrToS16);
+        swr_free(&swrToFltp);
+        avcodec_free_context(&dec);
+        avcodec_free_context(&enc);
+        pcmBuf.clear();
+        pcmBuf.shrink_to_fit();
+        outS16Chunk.clear();
+        outS16Chunk.shrink_to_fit();
+    }
+
+    void encodeOutS16Chunks(bool flushAll, AVPacket *scratchPkt) {
+        if (!enc || !swrToFltp || !encAudioFrame) return;
+        const size_t step = static_cast<size_t>(encFrameSize) * static_cast<size_t>(channels);
+        size_t offsetSamples = 0;
+
+        auto sendSamples = [&](const int16_t *ptr, int frameCount) {
+            av_frame_make_writable(encAudioFrame);
+            encAudioFrame->nb_samples = frameCount;
+            const uint8_t *inPtr[1] = {reinterpret_cast<const uint8_t *>(ptr)};
+            swr_convert(swrToFltp, encAudioFrame->data, frameCount, inPtr, frameCount);
+            encAudioFrame->pts = nextEncAudioPtsSamples;
+            nextEncAudioPtsSamples += frameCount;
+
+            if (avcodec_send_frame(enc, encAudioFrame) >= 0) {
+                while (avcodec_receive_packet(enc, scratchPkt) >= 0) {
+                    PreparedPacket ab;
+                    ab.data.assign(scratchPkt->data, scratchPkt->data + scratchPkt->size);
+                    ab.ptsUs = av_rescale_q(scratchPkt->pts, enc->time_base, AVRational{1, AV_TIME_BASE});
+                    ab.durationUs = av_rescale_q(scratchPkt->duration, enc->time_base, AVRational{1, AV_TIME_BASE});
+                    ab.isKey = (scratchPkt->flags & AV_PKT_FLAG_KEY) != 0;
+                    packets.push_back(std::move(ab));
+                    av_packet_unref(scratchPkt);
+                }
+            }
+        };
+
+        while (offsetSamples + step <= outS16Chunk.size()) {
+            sendSamples(outS16Chunk.data() + offsetSamples, encFrameSize);
+            offsetSamples += step;
+        }
+        if (offsetSamples > 0) {
+            outS16Chunk.erase(outS16Chunk.begin(), outS16Chunk.begin() + static_cast<ptrdiff_t>(offsetSamples));
+        }
+
+        if (flushAll) {
+            if (!outS16Chunk.empty()) {
+                const int remFrames = static_cast<int>(outS16Chunk.size() / static_cast<size_t>(channels));
+                if (remFrames > 0) {
+                    sendSamples(outS16Chunk.data(), remFrames);
+                }
+                outS16Chunk.clear();
+            }
+            avcodec_send_frame(enc, nullptr);
+            while (avcodec_receive_packet(enc, scratchPkt) >= 0) {
+                PreparedPacket ab;
+                ab.data.assign(scratchPkt->data, scratchPkt->data + scratchPkt->size);
+                ab.ptsUs = av_rescale_q(scratchPkt->pts, enc->time_base, AVRational{1, AV_TIME_BASE});
+                ab.durationUs = av_rescale_q(scratchPkt->duration, enc->time_base, AVRational{1, AV_TIME_BASE});
+                ab.isKey = (scratchPkt->flags & AV_PKT_FLAG_KEY) != 0;
+                packets.push_back(std::move(ab));
+                av_packet_unref(scratchPkt);
+            }
+        }
+    }
+
+    void stretchAvailablePcm(bool finalDrain, AVPacket *scratchPkt) {
+        const size_t totalFrames = pcmBuf.size() / static_cast<size_t>(channels);
+        if (totalFrames <= pcmHeadFrames) return;
+
+        while (totalOutAudioFrames < maxOutAudioFrames) {
+            const size_t absIdx0 = pcmHeadFrames + static_cast<size_t>(readPosInBuf);
+            if (!finalDrain) {
+                if (absIdx0 + 1 >= totalFrames) break;
+            } else {
+                if (absIdx0 >= totalFrames) break;
+            }
+            const size_t absIdx1 = std::min(absIdx0 + 1, totalFrames - 1);
+            const double floorPos = std::floor(readPosInBuf);
+            const float frac = static_cast<float>(readPosInBuf - floorPos);
+
+            for (int ch = 0; ch < channels; ++ch) {
+                const float s0 = static_cast<float>(pcmBuf[absIdx0 * static_cast<size_t>(channels) + ch]);
+                const float s1 = static_cast<float>(pcmBuf[absIdx1 * static_cast<size_t>(channels) + ch]);
+                const int v = static_cast<int>(std::lround(s0 + (s1 - s0) * frac));
+                outS16Chunk.push_back(static_cast<int16_t>(std::clamp(v, -32768, 32767)));
+            }
+
+            readPosInBuf += srcStepPerOutFrame;
+            totalOutAudioFrames++;
+
+            if (outS16Chunk.size() >= static_cast<size_t>(encFrameSize) * static_cast<size_t>(channels) * 2) {
+                encodeOutS16Chunks(false, scratchPkt);
+            }
+        }
+
+        const size_t consumedFrames = static_cast<size_t>(std::max(0.0, std::floor(readPosInBuf)));
+        if (consumedFrames > 0) {
+            pcmHeadFrames += consumedFrames;
+            readPosInBuf -= static_cast<double>(consumedFrames);
+        }
+        if (pcmHeadFrames >= 8192) {
+            const size_t eraseSamples = pcmHeadFrames * static_cast<size_t>(channels);
+            pcmBuf.erase(pcmBuf.begin(), pcmBuf.begin() + static_cast<ptrdiff_t>(eraseSamples));
+            pcmHeadFrames = 0;
+        }
+    }
+};
+
+bool initAudioEncodeTrack(
+    MuxTrackState &track,
+    double effSpeed,
+    qint64 actualVideoDurationUs) {
+    AVStream *inSt = track.inStream;
+    const AVCodec *decCodec = avcodec_find_decoder(inSt->codecpar->codec_id);
+    if (!decCodec) return false;
+    track.dec = avcodec_alloc_context3(decCodec);
+    if (!track.dec || avcodec_parameters_to_context(track.dec, inSt->codecpar) < 0 ||
+        avcodec_open2(track.dec, decCodec, nullptr) < 0) {
+        return false;
+    }
+
+    const int sampleRate = std::clamp(track.dec->sample_rate > 0 ? track.dec->sample_rate : 48000, 8000, 192000);
+    const int srcCh = track.dec->ch_layout.nb_channels;
+    const int preferredCh = (srcCh >= 3 && srcCh <= 6) ? srcCh : std::clamp(srcCh > 0 ? srcCh : 2, 1, 2);
+
+    const AVCodec *encCodec = avcodec_find_encoder(AV_CODEC_ID_AAC);
+    if (!encCodec) return false;
+
+    auto tryOpenEnc = [&](int chCount) -> bool {
+        AVChannelLayout layout;
+        av_channel_layout_default(&layout, chCount);
+        AVCodecContext *c = avcodec_alloc_context3(encCodec);
+        c->sample_fmt = AV_SAMPLE_FMT_FLTP;
+        c->sample_rate = sampleRate;
+        c->bit_rate = (chCount > 2) ? 256'000 : 160'000;
+        av_channel_layout_copy(&c->ch_layout, &layout);
+        c->time_base = AVRational{1, sampleRate};
+        c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        av_channel_layout_uninit(&layout);
+        if (avcodec_open2(c, encCodec, nullptr) < 0) {
+            avcodec_free_context(&c);
+            return false;
+        }
+        track.enc = c;
+        track.channels = chCount;
+        return true;
+    };
+
+    if (!tryOpenEnc(preferredCh) && (preferredCh == 2 || !tryOpenEnc(2))) {
+        return false;
+    }
+
+    track.sampleRate = sampleRate;
+    track.srcStepPerOutFrame = std::clamp(effSpeed, 0.125, 1.0);
+    track.maxOutAudioFrames = std::max<qint64>(
+        1, std::llround((static_cast<double>(actualVideoDurationUs) / 1'000'000.0) * static_cast<double>(sampleRate)) +
+               (sampleRate / 25));
+
+    swr_alloc_set_opts2(
+        &track.swrToS16,
+        &track.enc->ch_layout, AV_SAMPLE_FMT_S16, sampleRate,
+        &track.dec->ch_layout, track.dec->sample_fmt,
+        track.dec->sample_rate > 0 ? track.dec->sample_rate : sampleRate,
+        0, nullptr);
+    swr_alloc_set_opts2(
+        &track.swrToFltp,
+        &track.enc->ch_layout, track.enc->sample_fmt, sampleRate,
+        &track.enc->ch_layout, AV_SAMPLE_FMT_S16, sampleRate,
+        0, nullptr);
+    if (!track.swrToS16 || swr_init(track.swrToS16) < 0 ||
+        !track.swrToFltp || swr_init(track.swrToFltp) < 0) {
+        return false;
+    }
+
+    track.encFrameSize = track.enc->frame_size > 0 ? track.enc->frame_size : 1024;
+    track.decFrame = av_frame_alloc();
+    track.encAudioFrame = av_frame_alloc();
+    track.encAudioFrame->format = track.enc->sample_fmt;
+    track.encAudioFrame->sample_rate = sampleRate;
+    av_channel_layout_copy(&track.encAudioFrame->ch_layout, &track.enc->ch_layout);
+    track.encAudioFrame->nb_samples = track.encFrameSize;
+    if (av_frame_get_buffer(track.encAudioFrame, 0) < 0) return false;
+
+    track.outParams = avcodec_parameters_alloc();
+    avcodec_parameters_from_context(track.outParams, track.enc);
+    track.outParams->codec_tag = 0;
+    track.outPreferredTimeBase = track.enc->time_base;
+    track.handlerName = "SoundHandler";
+    return true;
+}
+
+bool initSubtitleMovTextTrack(MuxTrackState &track, int videoW, int videoH) {
+    AVStream *inSt = track.inStream;
+    const AVCodec *decCodec = avcodec_find_decoder(inSt->codecpar->codec_id);
+    const AVCodec *encCodec = avcodec_find_encoder(AV_CODEC_ID_MOV_TEXT);
+    if (!decCodec || !encCodec) return false;
+
+    track.dec = avcodec_alloc_context3(decCodec);
+    if (!track.dec || avcodec_parameters_to_context(track.dec, inSt->codecpar) < 0 ||
+        avcodec_open2(track.dec, decCodec, nullptr) < 0) {
+        return false;
+    }
+
+    track.enc = avcodec_alloc_context3(encCodec);
+    track.enc->time_base = AVRational{1, 1000};
+    track.enc->width = std::max(16, videoW);
+    track.enc->height = std::max(16, videoH);
+    const char *hdr = (track.dec->subtitle_header && track.dec->subtitle_header_size > 0)
+                          ? reinterpret_cast<const char *>(track.dec->subtitle_header)
+                          : kDefaultAssHeader;
+    track.enc->subtitle_header_size = static_cast<int>(std::strlen(hdr));
+    track.enc->subtitle_header = static_cast<uint8_t *>(av_mallocz(track.enc->subtitle_header_size + 1));
+    std::memcpy(track.enc->subtitle_header, hdr, static_cast<size_t>(track.enc->subtitle_header_size));
+
+    if (avcodec_open2(track.enc, encCodec, nullptr) < 0) {
+        return false;
+    }
+
+    track.outParams = avcodec_parameters_alloc();
+    avcodec_parameters_from_context(track.outParams, track.enc);
+    track.outParams->codec_tag = 0;
+    track.outPreferredTimeBase = AVRational{1, 1000};
+    track.handlerName = "SubtitleHandler";
+    return true;
+}
+
+bool muxVideoWithAllAudioAndSubtitles(
     const QString &originalPath,
     const QString &videoOnlyPath,
     const QString &finalOutputPath,
@@ -365,27 +509,23 @@ bool muxVideoWithSlowMoAudio(
     qint64 videoEndPtsUs,
     qint64 actualVideoDurationUs,
     float speedFactor,
-    bool isFpsBoostFallbackTranscode,
+    bool isFpsBoostOnly,
+    bool includeAudio,
+    bool includeSubtitles,
+    int videoWidth,
+    int videoHeight,
     std::atomic<bool> &isCancelled,
-    const std::function<void(float)> &onAudioProgress) {
+    const std::function<void(float)> &onExtraProgress) {
     AVFormatContext *vFmt = nullptr;
-    AVFormatContext *aFmt = nullptr;
+    AVFormatContext *srcFmt = nullptr;
     AVFormatContext *outFmt = nullptr;
-    AVCodecContext *aDec = nullptr;
-    AVCodecContext *aEnc = nullptr;
-    SwrContext *swrToS16 = nullptr;
-    SwrContext *swrToFltp = nullptr;
     AVPacket *pkt = av_packet_alloc();
-    AVFrame *decFrame = av_frame_alloc();
     bool ok = false;
 
+    std::vector<MuxTrackState> tracks;
     auto cleanup = [&]() {
-        av_frame_free(&decFrame);
+        tracks.clear();
         av_packet_free(&pkt);
-        swr_free(&swrToS16);
-        swr_free(&swrToFltp);
-        avcodec_free_context(&aDec);
-        avcodec_free_context(&aEnc);
         if (outFmt) {
             if (!(outFmt->oformat->flags & AVFMT_NOFILE) && outFmt->pb) {
                 avio_closep(&outFmt->pb);
@@ -393,7 +533,7 @@ bool muxVideoWithSlowMoAudio(
             avformat_free_context(outFmt);
         }
         if (vFmt) avformat_close_input(&vFmt);
-        if (aFmt) avformat_close_input(&aFmt);
+        if (srcFmt) avformat_close_input(&srcFmt);
     };
 
     if (avformat_open_input(&vFmt, videoOnlyPath.toUtf8().constData(), nullptr, nullptr) < 0 ||
@@ -406,238 +546,270 @@ bool muxVideoWithSlowMoAudio(
         cleanup();
         return false;
     }
-
-    if (avformat_open_input(&aFmt, originalPath.toUtf8().constData(), nullptr, nullptr) < 0 ||
-        avformat_find_stream_info(aFmt, nullptr) < 0) {
-        cleanup();
-        return false;
-    }
-    const int aIdx = av_find_best_stream(aFmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
-    if (aIdx < 0) {
-        cleanup();
-        return false;
-    }
-
     AVStream *inVStream = vFmt->streams[vIdx];
-    AVStream *inAStream = aFmt->streams[aIdx];
 
-    const AVCodec *decCodec = avcodec_find_decoder(inAStream->codecpar->codec_id);
-    if (!decCodec) {
-        cleanup();
-        return false;
-    }
-    aDec = avcodec_alloc_context3(decCodec);
-    if (!aDec || avcodec_parameters_to_context(aDec, inAStream->codecpar) < 0 ||
-        avcodec_open2(aDec, decCodec, nullptr) < 0) {
+    if (avformat_open_input(&srcFmt, originalPath.toUtf8().constData(), nullptr, nullptr) < 0 ||
+        avformat_find_stream_info(srcFmt, nullptr) < 0) {
         cleanup();
         return false;
     }
 
-    const int sampleRate = std::clamp(aDec->sample_rate > 0 ? aDec->sample_rate : 48000, 8000, 192000);
-    const int channels = std::clamp(aDec->ch_layout.nb_channels > 0 ? aDec->ch_layout.nb_channels : 2, 1, 2);
-    AVChannelLayout outLayout;
-    av_channel_layout_default(&outLayout, channels);
+    const double effSpeed = isFpsBoostOnly ? 1.0 : std::clamp(static_cast<double>(speedFactor), 0.125, 1.0);
+    std::vector<int> streamToTrack(srcFmt->nb_streams, -1);
 
-    swr_alloc_set_opts2(
-        &swrToS16,
-        &outLayout, AV_SAMPLE_FMT_S16, sampleRate,
-        &aDec->ch_layout, aDec->sample_fmt, aDec->sample_rate > 0 ? aDec->sample_rate : sampleRate,
-        0, nullptr);
-    if (!swrToS16 || swr_init(swrToS16) < 0) {
-        av_channel_layout_uninit(&outLayout);
+    for (unsigned i = 0; i < srcFmt->nb_streams; ++i) {
+        AVStream *st = srcFmt->streams[i];
+        if (!st || !st->codecpar) continue;
+
+        if (includeAudio && st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            MuxTrackState track;
+            track.srcStreamIndex = static_cast<int>(i);
+            track.inStream = st;
+            if (isFpsBoostOnly && isMp4PassthroughAudioCodec(st->codecpar->codec_id)) {
+                track.kind = MuxTrackState::Kind::AudioPassthrough;
+                track.outParams = avcodec_parameters_alloc();
+                avcodec_parameters_copy(track.outParams, st->codecpar);
+                track.outParams->codec_tag = 0;
+                track.outPreferredTimeBase = AVRational{1, AV_TIME_BASE};
+                track.handlerName = "SoundHandler";
+                streamToTrack[i] = static_cast<int>(tracks.size());
+                tracks.push_back(std::move(track));
+            } else {
+                track.kind = MuxTrackState::Kind::AudioEncode;
+                if (initAudioEncodeTrack(track, effSpeed, actualVideoDurationUs)) {
+                    streamToTrack[i] = static_cast<int>(tracks.size());
+                    tracks.push_back(std::move(track));
+                }
+            }
+        } else if (includeSubtitles && st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE &&
+                   isTextSubtitleCodec(st->codecpar->codec_id)) {
+            MuxTrackState track;
+            track.srcStreamIndex = static_cast<int>(i);
+            track.inStream = st;
+            track.kind = MuxTrackState::Kind::SubtitleToMovText;
+            if (initSubtitleMovTextTrack(track, videoWidth, videoHeight)) {
+                streamToTrack[i] = static_cast<int>(tracks.size());
+                tracks.push_back(std::move(track));
+            }
+        }
+    }
+
+    if (tracks.empty()) {
         cleanup();
         return false;
     }
 
-    if (videoOriginPtsUs > 0) {
-        const int64_t seekTs = av_rescale_q(videoOriginPtsUs, AVRational{1, AV_TIME_BASE}, inAStream->time_base);
-        av_seek_frame(aFmt, aIdx, seekTs, AVSEEK_FLAG_BACKWARD);
-        avcodec_flush_buffers(aDec);
+    bool hasSubTracks = false;
+    for (const auto &t : tracks) {
+        if (t.kind == MuxTrackState::Kind::SubtitleToMovText) {
+            hasSubTracks = true;
+            break;
+        }
     }
 
-    std::vector<int16_t> flatPcm;
-    const size_t maxSamples = static_cast<size_t>(sampleRate) * static_cast<size_t>(channels) * 60;
-    const qint64 audioEndUs = isFpsBoostFallbackTranscode
-                                  ? (videoOriginPtsUs + actualVideoDurationUs)
-                                  : videoEndPtsUs;
+    // Look back slightly so active subtitles that started just before trimStart are captured and clipped
+    const qint64 seekStartUs = hasSubTracks
+                                   ? std::max<qint64>(0, videoOriginPtsUs - 15'000'000LL)
+                                   : std::max<qint64>(0, videoOriginPtsUs - 200'000LL);
+    if (seekStartUs > 0) {
+        av_seek_frame(srcFmt, -1, seekStartUs, AVSEEK_FLAG_BACKWARD);
+    }
 
-    auto consumeDecodedAudioFrame = [&](AVFrame *f) {
+    const qint64 trimSrcSpanUs = std::llround(static_cast<double>(actualVideoDurationUs) * effSpeed);
+    const qint64 audioEndUs = isFpsBoostOnly ? (videoOriginPtsUs + actualVideoDurationUs) : std::max(videoEndPtsUs, videoOriginPtsUs + trimSrcSpanUs);
+    const qint64 subEndUs = std::max(videoEndPtsUs, videoOriginPtsUs + trimSrcSpanUs);
+    const qint64 maxReadEndUs = std::max(audioEndUs, subEndUs) + 100'000;
+
+    auto consumeDecodedAudioFrame = [&](MuxTrackState &track, AVFrame *f) {
         const qint64 rawPts = (f->best_effort_timestamp != AV_NOPTS_VALUE) ? f->best_effort_timestamp : f->pts;
         const qint64 ptsUs = (rawPts != AV_NOPTS_VALUE)
-                                 ? av_rescale_q(rawPts, inAStream->time_base, AVRational{1, AV_TIME_BASE})
+                                 ? av_rescale_q(rawPts, track.inStream->time_base, AVRational{1, AV_TIME_BASE})
                                  : videoOriginPtsUs;
-        if (ptsUs < videoOriginPtsUs - 5'000 || ptsUs > audioEndUs + 15'000) return;
+        if (ptsUs < videoOriginPtsUs - 5'000 || ptsUs > audioEndUs + 20'000) return;
 
+        const int inRate = track.dec->sample_rate > 0 ? track.dec->sample_rate : track.sampleRate;
         const int outCap = static_cast<int>(av_rescale_rnd(
-            swr_get_delay(swrToS16, aDec->sample_rate) + f->nb_samples,
-            sampleRate, aDec->sample_rate, AV_ROUND_UP));
-        std::vector<int16_t> tmp(static_cast<size_t>(std::max(1, outCap)) * channels);
+            swr_get_delay(track.swrToS16, inRate) + f->nb_samples,
+            track.sampleRate, inRate, AV_ROUND_UP));
+        std::vector<int16_t> tmp(static_cast<size_t>(std::max(1, outCap)) * static_cast<size_t>(track.channels));
         uint8_t *outPtr[1] = {reinterpret_cast<uint8_t *>(tmp.data())};
-        const int converted = swr_convert(swrToS16, outPtr, outCap, const_cast<const uint8_t **>(f->data), f->nb_samples);
+        const int converted = swr_convert(
+            track.swrToS16, outPtr, outCap,
+            const_cast<const uint8_t **>(f->data), f->nb_samples);
         if (converted > 0) {
-            flatPcm.insert(flatPcm.end(), tmp.begin(), tmp.begin() + converted * channels);
+            track.pcmBuf.insert(
+                track.pcmBuf.end(),
+                tmp.begin(),
+                tmp.begin() + static_cast<ptrdiff_t>(converted) * track.channels);
+            track.stretchAvailablePcm(false, pkt);
         }
     };
 
-    while (flatPcm.size() < maxSamples && av_read_frame(aFmt, pkt) >= 0) {
+    std::vector<uint8_t> subEncodeBuf(16 * 1024);
+
+    while (av_read_frame(srcFmt, pkt) >= 0) {
         if (isCancelled.load()) {
             av_packet_unref(pkt);
-            av_channel_layout_uninit(&outLayout);
             cleanup();
             return false;
         }
-        if (pkt->stream_index == aIdx) {
-            const qint64 rawPts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
-            const qint64 ptsUs = (rawPts != AV_NOPTS_VALUE)
-                                     ? av_rescale_q(rawPts, inAStream->time_base, AVRational{1, AV_TIME_BASE})
-                                     : videoOriginPtsUs;
-            if (ptsUs > audioEndUs + 50'000) {
-                av_packet_unref(pkt);
-                break;
+        const int idx = pkt->stream_index;
+        AVStream *pktStream = (idx >= 0 && idx < static_cast<int>(srcFmt->nb_streams)) ? srcFmt->streams[idx] : nullptr;
+        const qint64 rawPts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
+        const qint64 sampleTimeUs = (pktStream && rawPts != AV_NOPTS_VALUE)
+                                        ? av_rescale_q(rawPts, pktStream->time_base, AVRational{1, AV_TIME_BASE})
+                                        : videoOriginPtsUs;
+
+        if (sampleTimeUs > maxReadEndUs + 2'000'000) {
+            av_packet_unref(pkt);
+            break;
+        }
+        if (idx < 0 || idx >= static_cast<int>(streamToTrack.size()) || streamToTrack[idx] < 0) {
+            av_packet_unref(pkt);
+            continue;
+        }
+
+        MuxTrackState &track = tracks[streamToTrack[idx]];
+        if (sampleTimeUs > maxReadEndUs) {
+            av_packet_unref(pkt);
+            continue;
+        }
+
+        if (track.kind == MuxTrackState::Kind::AudioPassthrough) {
+            if (sampleTimeUs <= audioEndUs + 25'000 && pkt->size > 0) {
+                auto shifted = FrameRateScheduler::shiftPassthroughAudioPtsUs(
+                    sampleTimeUs, videoOriginPtsUs, actualVideoDurationUs, track.lastAudioPtsUs);
+                if (shifted.has_value()) {
+                    track.lastAudioPtsUs = *shifted;
+                    PreparedPacket ab;
+                    ab.data.assign(pkt->data, pkt->data + pkt->size);
+                    ab.ptsUs = *shifted;
+                    ab.durationUs = (pkt->duration > 0)
+                                        ? av_rescale_q(pkt->duration, track.inStream->time_base, AVRational{1, AV_TIME_BASE})
+                                        : 0;
+                    ab.isKey = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+                    track.packets.push_back(std::move(ab));
+                }
             }
-            if (avcodec_send_packet(aDec, pkt) >= 0) {
-                while (avcodec_receive_frame(aDec, decFrame) >= 0) {
-                    consumeDecodedAudioFrame(decFrame);
+        } else if (track.kind == MuxTrackState::Kind::AudioEncode) {
+            if (sampleTimeUs >= videoOriginPtsUs - 200'000 && sampleTimeUs <= audioEndUs + 50'000) {
+                if (avcodec_send_packet(track.dec, pkt) >= 0) {
+                    while (avcodec_receive_frame(track.dec, track.decFrame) >= 0) {
+                        consumeDecodedAudioFrame(track, track.decFrame);
+                    }
+                }
+            }
+        } else if (track.kind == MuxTrackState::Kind::SubtitleToMovText) {
+            AVSubtitle sub = {};
+            int gotSub = 0;
+            if (avcodec_decode_subtitle2(track.dec, &sub, &gotSub, pkt) >= 0 && gotSub && sub.num_rects > 0) {
+                const qint64 basePtsUs = (sub.pts != AV_NOPTS_VALUE) ? sub.pts : sampleTimeUs;
+                const qint64 srcStartUs = basePtsUs + static_cast<qint64>(sub.start_display_time) * 1000LL;
+                qint64 rawDurUs = 0;
+                if (sub.end_display_time > sub.start_display_time) {
+                    rawDurUs = static_cast<qint64>(sub.end_display_time - sub.start_display_time) * 1000LL;
+                } else if (pkt->duration > 0) {
+                    rawDurUs = av_rescale_q(pkt->duration, track.inStream->time_base, AVRational{1, AV_TIME_BASE});
+                } else {
+                    rawDurUs = 2'000'000LL;
+                }
+                const qint64 srcEndUs = srcStartUs + rawDurUs;
+                const qint64 clippedStart = std::max(srcStartUs, videoOriginPtsUs);
+                const qint64 clippedEnd = std::min(srcEndUs, subEndUs);
+                if (clippedEnd > clippedStart + 20'000) {
+                    const qint64 outStartUs = std::clamp<qint64>(
+                        std::llround(static_cast<double>(clippedStart - videoOriginPtsUs) / effSpeed),
+                        0, std::max<qint64>(0, actualVideoDurationUs - 50'000));
+                    const qint64 outEndUs = std::clamp<qint64>(
+                        std::llround(static_cast<double>(clippedEnd - videoOriginPtsUs) / effSpeed),
+                        outStartUs + 50'000, actualVideoDurationUs);
+                    const qint64 outDurUs = outEndUs - outStartUs;
+
+                    sub.start_display_time = 0;
+                    sub.end_display_time = static_cast<uint32_t>(std::max<qint64>(1, outDurUs / 1000LL));
+                    const int encBytes = avcodec_encode_subtitle(
+                        track.enc, subEncodeBuf.data(), static_cast<int>(subEncodeBuf.size()), &sub);
+                    if (encBytes > 0) {
+                        PreparedPacket sp;
+                        sp.data.assign(subEncodeBuf.data(), subEncodeBuf.data() + encBytes);
+                        sp.ptsUs = outStartUs;
+                        sp.durationUs = outDurUs;
+                        sp.isKey = true;
+                        track.packets.push_back(std::move(sp));
+                    }
+                }
+            }
+            avsubtitle_free(&sub);
+        }
+
+        av_packet_unref(pkt);
+    }
+
+    if (onExtraProgress) onExtraProgress(0.55f);
+
+    // Flush encoders and sort/normalize subtitle timing
+    for (auto &track : tracks) {
+        if (isCancelled.load()) {
+            cleanup();
+            return false;
+        }
+        if (track.kind == MuxTrackState::Kind::AudioEncode) {
+            avcodec_send_packet(track.dec, nullptr);
+            while (avcodec_receive_frame(track.dec, track.decFrame) >= 0) {
+                consumeDecodedAudioFrame(track, track.decFrame);
+            }
+            // Flush swrToS16 tail
+            const int delaySamples = static_cast<int>(swr_get_delay(track.swrToS16, track.sampleRate));
+            if (delaySamples > 0) {
+                std::vector<int16_t> tmp(static_cast<size_t>(delaySamples) * static_cast<size_t>(track.channels));
+                uint8_t *outPtr[1] = {reinterpret_cast<uint8_t *>(tmp.data())};
+                const int converted = swr_convert(track.swrToS16, outPtr, delaySamples, nullptr, 0);
+                if (converted > 0) {
+                    track.pcmBuf.insert(
+                        track.pcmBuf.end(), tmp.begin(),
+                        tmp.begin() + static_cast<ptrdiff_t>(converted) * track.channels);
+                }
+            }
+            track.stretchAvailablePcm(true, pkt);
+            track.encodeOutS16Chunks(true, pkt);
+            track.releaseCodecs();
+        } else if (track.kind == MuxTrackState::Kind::SubtitleToMovText) {
+            track.releaseCodecs();
+            if (!track.packets.empty()) {
+                std::stable_sort(track.packets.begin(), track.packets.end(),
+                                 [](const PreparedPacket &a, const PreparedPacket &b) {
+                                     return a.ptsUs < b.ptsUs;
+                                 });
+                for (size_t k = 0; k < track.packets.size(); ++k) {
+                    if (k + 1 < track.packets.size()) {
+                        if (track.packets[k + 1].ptsUs < track.packets[k].ptsUs + 10'000) {
+                            track.packets[k + 1].ptsUs = track.packets[k].ptsUs + 10'000;
+                        }
+                        const qint64 maxAllowedDur = track.packets[k + 1].ptsUs - track.packets[k].ptsUs;
+                        track.packets[k].durationUs = std::min(track.packets[k].durationUs, std::max<qint64>(10'000, maxAllowedDur));
+                    }
                 }
             }
         }
-        av_packet_unref(pkt);
-    }
-    avcodec_send_packet(aDec, nullptr);
-    while (avcodec_receive_frame(aDec, decFrame) >= 0) {
-        consumeDecodedAudioFrame(decFrame);
     }
 
-    const int inFrames = static_cast<int>(flatPcm.size() / channels);
-    if (inFrames < 64) {
-        av_channel_layout_uninit(&outLayout);
+    size_t nonEmptyTrackCount = 0;
+    for (const auto &t : tracks) {
+        if (!t.packets.empty()) nonEmptyTrackCount++;
+    }
+    if (nonEmptyTrackCount == 0) {
         cleanup();
         return false;
     }
-    if (onAudioProgress) onAudioProgress(0.30f);
-
-    const float effSpeed = isFpsBoostFallbackTranscode ? 1.0f : speedFactor;
-    const int outFrames = FrameRateScheduler::resolveStretchedAudioOutFrames(
-        inFrames, sampleRate, effSpeed, actualVideoDurationUs);
-    if (outFrames <= 0) {
-        av_channel_layout_uninit(&outLayout);
-        cleanup();
-        return false;
-    }
-
-    const double effectiveStretchRatio = static_cast<double>(outFrames) / static_cast<double>(inFrames);
-    std::vector<int16_t> stretchedPcm(static_cast<size_t>(outFrames) * channels);
-    for (int f = 0; f < outFrames; ++f) {
-        const double srcPos = static_cast<double>(f) / effectiveStretchRatio;
-        const int i0 = std::clamp(static_cast<int>(srcPos), 0, inFrames - 1);
-        const int i1 = std::clamp(i0 + 1, 0, inFrames - 1);
-        const float frac = static_cast<float>(srcPos - i0);
-        for (int ch = 0; ch < channels; ++ch) {
-            const float s0 = static_cast<float>(flatPcm[static_cast<size_t>(i0) * channels + ch]);
-            const float s1 = static_cast<float>(flatPcm[static_cast<size_t>(i1) * channels + ch]);
-            const int v = static_cast<int>(std::lround(s0 + (s1 - s0) * frac));
-            stretchedPcm[static_cast<size_t>(f) * channels + ch] = static_cast<int16_t>(std::clamp(v, -32768, 32767));
-        }
-    }
-    if (onAudioProgress) onAudioProgress(0.55f);
-
-    const AVCodec *encCodec = avcodec_find_encoder(AV_CODEC_ID_AAC);
-    if (!encCodec) {
-        av_channel_layout_uninit(&outLayout);
-        cleanup();
-        return false;
-    }
-    aEnc = avcodec_alloc_context3(encCodec);
-    aEnc->sample_fmt = AV_SAMPLE_FMT_FLTP;
-    aEnc->bit_rate = 128'000;
-    aEnc->sample_rate = sampleRate;
-    av_channel_layout_copy(&aEnc->ch_layout, &outLayout);
-    aEnc->time_base = AVRational{1, sampleRate};
+    if (onExtraProgress) onExtraProgress(0.80f);
 
     if (avformat_alloc_output_context2(&outFmt, nullptr, "mp4", finalOutputPath.toUtf8().constData()) < 0 || !outFmt) {
-        av_channel_layout_uninit(&outLayout);
         cleanup();
         return false;
     }
-    if (outFmt->oformat->flags & AVFMT_GLOBALHEADER) {
-        aEnc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    }
-    if (avcodec_open2(aEnc, encCodec, nullptr) < 0) {
-        av_channel_layout_uninit(&outLayout);
-        cleanup();
-        return false;
-    }
-
-    swr_alloc_set_opts2(
-        &swrToFltp,
-        &aEnc->ch_layout, aEnc->sample_fmt, sampleRate,
-        &outLayout, AV_SAMPLE_FMT_S16, sampleRate,
-        0, nullptr);
-    av_channel_layout_uninit(&outLayout);
-    if (!swrToFltp || swr_init(swrToFltp) < 0) {
-        cleanup();
-        return false;
-    }
-
-    const int frameSize = aEnc->frame_size > 0 ? aEnc->frame_size : 1024;
-    AVFrame *encAudioFrame = av_frame_alloc();
-    encAudioFrame->format = aEnc->sample_fmt;
-    encAudioFrame->sample_rate = sampleRate;
-    av_channel_layout_copy(&encAudioFrame->ch_layout, &aEnc->ch_layout);
-    encAudioFrame->nb_samples = frameSize;
-    av_frame_get_buffer(encAudioFrame, 0);
-
-    std::vector<AudioPacketBuffer> encodedAudioPackets;
-    int cursor = 0;
-    qint64 ptsSamples = 0;
-    while (cursor < outFrames) {
-        if (isCancelled.load()) {
-            av_frame_free(&encAudioFrame);
-            cleanup();
-            return false;
-        }
-        const int chunk = std::min(frameSize, outFrames - cursor);
-        av_frame_make_writable(encAudioFrame);
-        encAudioFrame->nb_samples = chunk;
-        const uint8_t *inPtr[1] = {reinterpret_cast<const uint8_t *>(stretchedPcm.data() + static_cast<size_t>(cursor) * channels)};
-        swr_convert(swrToFltp, encAudioFrame->data, chunk, inPtr, chunk);
-        encAudioFrame->pts = ptsSamples;
-        ptsSamples += chunk;
-        cursor += chunk;
-
-        if (avcodec_send_frame(aEnc, encAudioFrame) >= 0) {
-            while (avcodec_receive_packet(aEnc, pkt) >= 0) {
-                AudioPacketBuffer ab;
-                ab.data.assign(pkt->data, pkt->data + pkt->size);
-                ab.ptsUs = av_rescale_q(pkt->pts, aEnc->time_base, AVRational{1, AV_TIME_BASE});
-                ab.durationUs = av_rescale_q(pkt->duration, aEnc->time_base, AVRational{1, AV_TIME_BASE});
-                ab.isKey = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
-                encodedAudioPackets.push_back(std::move(ab));
-                av_packet_unref(pkt);
-            }
-        }
-    }
-    avcodec_send_frame(aEnc, nullptr);
-    while (avcodec_receive_packet(aEnc, pkt) >= 0) {
-        AudioPacketBuffer ab;
-        ab.data.assign(pkt->data, pkt->data + pkt->size);
-        ab.ptsUs = av_rescale_q(pkt->pts, aEnc->time_base, AVRational{1, AV_TIME_BASE});
-        ab.durationUs = av_rescale_q(pkt->duration, aEnc->time_base, AVRational{1, AV_TIME_BASE});
-        ab.isKey = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
-        encodedAudioPackets.push_back(std::move(ab));
-        av_packet_unref(pkt);
-    }
-    av_frame_free(&encAudioFrame);
-
-    if (encodedAudioPackets.empty()) {
-        cleanup();
-        return false;
-    }
-    if (onAudioProgress) onAudioProgress(0.80f);
 
     AVStream *outVStream = avformat_new_stream(outFmt, nullptr);
-    AVStream *outAStream = avformat_new_stream(outFmt, nullptr);
-    if (!outVStream || !outAStream) {
+    if (!outVStream) {
         cleanup();
         return false;
     }
@@ -645,9 +817,19 @@ bool muxVideoWithSlowMoAudio(
     outVStream->codecpar->codec_tag = 0;
     outVStream->time_base = inVStream->time_base;
 
-    avcodec_parameters_from_context(outAStream->codecpar, aEnc);
-    outAStream->codecpar->codec_tag = 0;
-    outAStream->time_base = aEnc->time_base;
+    for (auto &track : tracks) {
+        if (track.packets.empty()) continue;
+        AVStream *outSt = avformat_new_stream(outFmt, nullptr);
+        if (!outSt) {
+            cleanup();
+            return false;
+        }
+        avcodec_parameters_copy(outSt->codecpar, track.outParams);
+        outSt->codecpar->codec_tag = 0;
+        outSt->time_base = track.outPreferredTimeBase;
+        copyStreamMetadataAndDisposition(outSt, track.inStream, track.handlerName);
+        track.outStream = outSt;
+    }
 
     if (!(outFmt->oformat->flags & AVFMT_NOFILE)) {
         if (avio_open(&outFmt->pb, finalOutputPath.toUtf8().constData(), AVIO_FLAG_WRITE) < 0) {
@@ -664,7 +846,6 @@ bool muxVideoWithSlowMoAudio(
     }
     av_dict_free(&muxOpts);
 
-    size_t audioIdx = 0;
     bool videoDone = false;
     bool hasPendingVideo = false;
     AVPacket *vPkt = av_packet_alloc();
@@ -684,16 +865,16 @@ bool muxVideoWithSlowMoAudio(
     readNextVideo();
 
     int vWritten = 0;
-    int aWritten = 0;
+    int extraWritten = 0;
     qint64 lastVOutPts = -1;
-    qint64 lastAOutPtsUs = -1;
 
-    while (hasPendingVideo || audioIdx < encodedAudioPackets.size()) {
+    while (true) {
         if (isCancelled.load()) {
             av_packet_free(&vPkt);
             cleanup();
             return false;
         }
+
         qint64 nextVideoUs = std::numeric_limits<qint64>::max();
         if (hasPendingVideo) {
             const qint64 ts = (vPkt->pts != AV_NOPTS_VALUE) ? vPkt->pts : vPkt->dts;
@@ -701,11 +882,22 @@ bool muxVideoWithSlowMoAudio(
                               ? av_rescale_q(ts, inVStream->time_base, AVRational{1, AV_TIME_BASE})
                               : 0;
         }
-        const qint64 nextAudioUs = (audioIdx < encodedAudioPackets.size())
-                                       ? encodedAudioPackets[audioIdx].ptsUs
-                                       : std::numeric_limits<qint64>::max();
 
-        if (hasPendingVideo && nextVideoUs <= nextAudioUs) {
+        int bestTrackIdx = -1;
+        qint64 bestTrackUs = std::numeric_limits<qint64>::max();
+        for (size_t i = 0; i < tracks.size(); ++i) {
+            const auto &t = tracks[i];
+            if (t.outStream && t.muxCursor < t.packets.size()) {
+                if (t.packets[t.muxCursor].ptsUs < bestTrackUs) {
+                    bestTrackUs = t.packets[t.muxCursor].ptsUs;
+                    bestTrackIdx = static_cast<int>(i);
+                }
+            }
+        }
+
+        if (!hasPendingVideo && bestTrackIdx < 0) break;
+
+        if (hasPendingVideo && nextVideoUs <= bestTrackUs) {
             const qint64 safePts = std::max<qint64>(nextVideoUs, lastVOutPts < 0 ? 0 : lastVOutPts + 1);
             lastVOutPts = safePts;
             vPkt->pts = av_rescale_q(safePts, AVRational{1, AV_TIME_BASE}, outVStream->time_base);
@@ -717,27 +909,33 @@ bool muxVideoWithSlowMoAudio(
             hasPendingVideo = false;
             vWritten++;
             readNextVideo();
-        } else if (audioIdx < encodedAudioPackets.size()) {
-            const auto &ab = encodedAudioPackets[audioIdx++];
-            const qint64 safeAudioUs = std::max<qint64>(ab.ptsUs, lastAOutPtsUs < 0 ? 0 : lastAOutPtsUs + 1);
-            lastAOutPtsUs = safeAudioUs;
+        } else if (bestTrackIdx >= 0) {
+            auto &track = tracks[bestTrackIdx];
+            const auto &ab = track.packets[track.muxCursor++];
+            qint64 ptsTB = av_rescale_q(ab.ptsUs, AVRational{1, AV_TIME_BASE}, track.outStream->time_base);
+            if (track.lastOutPts >= 0 && ptsTB <= track.lastOutPts) {
+                ptsTB = track.lastOutPts + 1;
+            }
+            track.lastOutPts = ptsTB;
+
             av_new_packet(pkt, static_cast<int>(ab.data.size()));
             std::memcpy(pkt->data, ab.data.data(), ab.data.size());
-            pkt->pts = av_rescale_q(safeAudioUs, AVRational{1, AV_TIME_BASE}, outAStream->time_base);
-            pkt->dts = pkt->pts;
-            pkt->duration = av_rescale_q(ab.durationUs, AVRational{1, AV_TIME_BASE}, outAStream->time_base);
+            pkt->pts = ptsTB;
+            pkt->dts = ptsTB;
+            const qint64 durTB = av_rescale_q(ab.durationUs, AVRational{1, AV_TIME_BASE}, track.outStream->time_base);
+            pkt->duration = (track.kind == MuxTrackState::Kind::SubtitleToMovText) ? std::max<qint64>(1, durTB) : durTB;
             pkt->flags = ab.isKey ? AV_PKT_FLAG_KEY : 0;
-            pkt->stream_index = outAStream->index;
+            pkt->stream_index = track.outStream->index;
             av_interleaved_write_frame(outFmt, pkt);
             av_packet_unref(pkt);
-            aWritten++;
+            extraWritten++;
         }
     }
     av_packet_free(&vPkt);
 
-    if (vWritten > 0 && aWritten > 0) {
+    if (vWritten > 0 && extraWritten > 0) {
         av_write_trailer(outFmt);
-        if (onAudioProgress) onAudioProgress(1.0f);
+        if (onExtraProgress) onExtraProgress(1.0f);
         ok = true;
     }
 
@@ -813,9 +1011,20 @@ RenderResult SlowMoVideoProcessor::processVideo(
     if (videoIdx < 0) {
         return failCleanup(QStringLiteral("No video track found in selected file."));
     }
-    const bool hasAudioTrack = av_find_best_stream(inFmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0) >= 0;
+    bool hasAudioTrack = false;
+    bool hasTextSubtitleTrack = false;
+    for (unsigned i = 0; i < inFmt->nb_streams; ++i) {
+        const AVCodecParameters *cp = inFmt->streams[i]->codecpar;
+        if (!cp) continue;
+        if (cp->codec_type == AVMEDIA_TYPE_AUDIO) {
+            hasAudioTrack = true;
+        } else if (cp->codec_type == AVMEDIA_TYPE_SUBTITLE && isTextSubtitleCodec(cp->codec_id)) {
+            hasTextSubtitleTrack = true;
+        }
+    }
     const bool willIncludeAudio = !request.muteAudio && hasAudioTrack;
-    targetPath = willIncludeAudio ? videoTempPath : request.outputFilePath;
+    const bool willIncludeExtraStreams = willIncludeAudio || hasTextSubtitleTrack;
+    targetPath = willIncludeExtraStreams ? videoTempPath : request.outputFilePath;
 
     AVStream *vStream = inFmt->streams[videoIdx];
     const int rawWidth = vStream->codecpar->width;
@@ -855,7 +1064,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
         const QStorageInfo tempVol(QFileInfo(targetPath).absolutePath());
         const QStorageInfo outVol(QFileInfo(request.outputFilePath).absolutePath());
         const bool sameMount = (tempVol.rootPath() == outVol.rootPath());
-        const qint64 needBytes = willIncludeAudio && sameMount
+        const qint64 needBytes = willIncludeExtraStreams && sameMount
                                      ? (estOutBytes * 205LL) / 100LL
                                      : (estOutBytes * 105LL) / 100LL;
         const qint64 availBytes = outVol.bytesAvailable();
@@ -1195,7 +1404,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
     const qint64 trimDurationMs = std::max<qint64>(300, request.trimEndMs - request.trimStartMs);
     const int estimatedSourceFrames = std::max(2, static_cast<int>(std::llround((trimDurationMs / 1000.0) * sourceFps)));
     FrameRateScheduler frameScheduler(speedPresetInfo(request.speedPreset).factor, outputFps);
-    RenderProgressTracker progressTracker(request.trimStartMs, request.trimEndMs, willIncludeAudio);
+    RenderProgressTracker progressTracker(request.trimStartMs, request.trimEndMs, willIncludeExtraStreams);
     QString frameFailureDetail;
 
     const QString modeBadge = [&]() {
@@ -1624,11 +1833,11 @@ RenderResult SlowMoVideoProcessor::processVideo(
         frameScheduler.totalScheduledDurationUs(),
         (static_cast<qint64>(outputFrameCount) * 1'000'000LL) / static_cast<qint64>(outputFps));
 
-    if (willIncludeAudio && !isCancelled.load()) {
-        auto emitAudioProgress = [&](float audioRatio, const QString &label) {
+    if (willIncludeExtraStreams && !isCancelled.load()) {
+        auto emitExtraProgress = [&](float ratio, const QString &label) {
             if (!onProgress) return;
             const qint64 elapsedNow = std::max<qint64>(1, elapsedTimer.elapsed());
-            const auto tracked = progressTracker.onAudioStage(audioRatio, elapsedNow);
+            const auto tracked = progressTracker.onAudioStage(ratio, elapsedNow);
             RenderProgress p;
             p.fraction = tracked.fraction;
             p.currentSourceFrame = sourceFramesProcessed;
@@ -1641,40 +1850,37 @@ RenderResult SlowMoVideoProcessor::processVideo(
             onProgress(p);
         };
 
-        bool audioMerged = false;
-        if (speedPresetInfo(request.speedPreset).isFpsBoostOnly) {
-            emitAudioProgress(0.0f, QStringLiteral("Keeping original soundtrack in sync\u2026"));
-            audioMerged = muxVideoWithPassthroughAudio(
-                request.inputPath, videoTempPath, request.outputFilePath,
-                videoOriginPtsUs, actualVideoDurationUs, isCancelled,
-                [&](float r) {
-                    emitAudioProgress(r, QStringLiteral("Frame-locking audio & %1fps video\u2026").arg(outputFps));
-                });
-            if (!audioMerged && !isCancelled.load()) {
-                // Source audio wasn't AAC/MP3 (e.g. Opus/Vorbis/PCM) — transcode cleanly at 1.0x speed
-                audioMerged = muxVideoWithSlowMoAudio(
-                    request.inputPath, videoTempPath, request.outputFilePath,
-                    videoOriginPtsUs, videoEndPtsUs, actualVideoDurationUs,
-                    1.0f, true, isCancelled,
-                    [&](float r) {
-                        emitAudioProgress(r, QStringLiteral("Frame-locking audio & %1fps video\u2026").arg(outputFps));
-                    });
-            }
-        } else {
-            emitAudioProgress(0.0f, QStringLiteral("Stretching slow-mo soundtrack\u2026"));
-            audioMerged = muxVideoWithSlowMoAudio(
-                request.inputPath, videoTempPath, request.outputFilePath,
-                videoOriginPtsUs, videoEndPtsUs, actualVideoDurationUs,
-                speedPresetInfo(request.speedPreset).factor, false, isCancelled,
-                [&](float r) {
-                    const QString lbl = (r < 0.75f)
-                                            ? QStringLiteral("Stretching slow-mo soundtrack\u2026")
-                                            : QStringLiteral("Frame-locking soundtrack & %1fps video\u2026").arg(outputFps);
-                    emitAudioProgress(r, lbl);
-                });
-        }
+        const bool isBoost = speedPresetInfo(request.speedPreset).isFpsBoostOnly;
+        const QString initMsg = willIncludeAudio
+                                    ? (isBoost ? QStringLiteral("Keeping audio tracks & subtitles in sync\u2026")
+                                               : QStringLiteral("Stretching soundtracks & timing subtitles\u2026"))
+                                    : QStringLiteral("Preserving & timing subtitle tracks\u2026");
+        emitExtraProgress(0.0f, initMsg);
 
-        if (!audioMerged && !isCancelled.load()) {
+        const bool merged = muxVideoWithAllAudioAndSubtitles(
+            request.inputPath,
+            videoTempPath,
+            request.outputFilePath,
+            videoOriginPtsUs,
+            videoEndPtsUs,
+            actualVideoDurationUs,
+            speedPresetInfo(request.speedPreset).factor,
+            isBoost,
+            willIncludeAudio,
+            hasTextSubtitleTrack,
+            targetWidth,
+            targetHeight,
+            isCancelled,
+            [&](float r) {
+                const QString lbl = willIncludeAudio
+                                        ? ((r < 0.75f && !isBoost)
+                                               ? QStringLiteral("Stretching soundtracks & timing subtitles\u2026")
+                                               : QStringLiteral("Frame-locking tracks & %1fps video\u2026").arg(outputFps))
+                                        : QStringLiteral("Frame-locking subtitles & %1fps video\u2026").arg(outputFps);
+                emitExtraProgress(r, lbl);
+            });
+
+        if (!merged && !isCancelled.load()) {
             QFile::remove(request.outputFilePath);
             if (!QFile::rename(videoTempPath, request.outputFilePath)) {
                 QFile::copy(videoTempPath, request.outputFilePath);

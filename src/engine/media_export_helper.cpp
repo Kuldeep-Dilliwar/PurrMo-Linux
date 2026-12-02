@@ -169,13 +169,21 @@ VideoMetadata MediaExportHelper::inspectVideo(const QString &filePath, const QSt
     }
 
     int videoIdx = av_find_best_stream(fmtCtx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-    int audioIdx = av_find_best_stream(fmtCtx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
     if (videoIdx < 0) {
         avformat_close_input(&fmtCtx);
         return meta;
     }
 
-    meta.hasAudio = (audioIdx >= 0);
+    for (unsigned i = 0; i < fmtCtx->nb_streams; ++i) {
+        const AVCodecParameters *cp = fmtCtx->streams[i]->codecpar;
+        if (!cp) continue;
+        if (cp->codec_type == AVMEDIA_TYPE_AUDIO) {
+            meta.audioTrackCount++;
+        } else if (cp->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+            meta.subtitleTrackCount++;
+        }
+    }
+    meta.hasAudio = (meta.audioTrackCount > 0);
     AVStream *vStream = fmtCtx->streams[videoIdx];
     meta.width = std::max(16, vStream->codecpar->width);
     meta.height = std::max(16, vStream->codecpar->height);

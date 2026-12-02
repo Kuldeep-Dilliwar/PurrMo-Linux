@@ -8,6 +8,7 @@
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
+#include <optional>
 
 class QWindow;
 
@@ -34,6 +35,8 @@ class PurrMoViewModel : public QObject {
     Q_PROPERTY(int sourceDisplayHeight READ sourceDisplayHeight NOTIFY uiStateChanged)
     Q_PROPERTY(int sourceFps READ sourceFps NOTIFY uiStateChanged)
     Q_PROPERTY(bool sourceHasAudio READ sourceHasAudio NOTIFY uiStateChanged)
+    Q_PROPERTY(int sourceAudioTrackCount READ sourceAudioTrackCount NOTIFY uiStateChanged)
+    Q_PROPERTY(int sourceSubtitleTrackCount READ sourceSubtitleTrackCount NOTIFY uiStateChanged)
     Q_PROPERTY(QStringList filmstripThumbs READ filmstripThumbs NOTIFY uiStateChanged)
     Q_PROPERTY(QString firstFilmstripThumb READ firstFilmstripThumb NOTIFY uiStateChanged)
 
@@ -101,6 +104,8 @@ public:
     int sourceDisplayHeight() const { return m_sourceVideo.displayHeight(); }
     int sourceFps() const { return m_sourceVideo.fps; }
     bool sourceHasAudio() const { return m_sourceVideo.hasAudio; }
+    int sourceAudioTrackCount() const { return m_sourceVideo.audioTrackCount; }
+    int sourceSubtitleTrackCount() const { return m_sourceVideo.subtitleTrackCount; }
     QStringList filmstripThumbs() const;
     QString firstFilmstripThumb() const;
 
@@ -148,6 +153,8 @@ public:
     Q_INVOKABLE void loadVideoFromPathOrUrl(const QString &pathOrUrl, bool fromExternalOpen = false);
     Q_INVOKABLE void loadSampleCatClip();
     Q_INVOKABLE void updateTrimRange(qint64 startMs, qint64 endMs);
+    Q_INVOKABLE void setTrimStartInput(const QString &text);
+    Q_INVOKABLE void setTrimEndInput(const QString &text);
     Q_INVOKABLE void selectSpeedPreset(int index);
     Q_INVOKABLE void selectTargetFps(int index);
     Q_INVOKABLE void selectSmoothnessPreset(int index);
@@ -181,7 +188,10 @@ public:
     Q_INVOKABLE void toggleDarkTheme();
     Q_INVOKABLE void consumeSnackbar();
     Q_INVOKABLE QString formatDuration(qint64 ms) const;
+    Q_INVOKABLE QString formatTrimTimestamp(qint64 ms) const;
     Q_INVOKABLE QString formatClipDate(qint64 createdAtMs) const;
+
+    static std::optional<qint64> parseTrimTimestamp(const QString &text);
 
 signals:
     void uiStateChanged();

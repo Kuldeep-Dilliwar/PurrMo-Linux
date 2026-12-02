@@ -207,6 +207,8 @@ struct VideoMetadata {
     int rotation = 0;
     int fps = 30;
     bool hasAudio = false;
+    int audioTrackCount = 0;
+    int subtitleTrackCount = 0;
     QStringList filmstripThumbPaths;
 
     int displayWidth() const { return (rotation == 90 || rotation == 270) ? height : width; }

@@ -479,6 +479,39 @@ void PurrMoViewModel::updateTrimRange(qint64 startMs, qint64 endMs) {
     emit uiStateChanged();
 }
 
+void PurrMoViewModel::setTrimStartInput(const QString &text) {
+    if (!m_sourceVideo.isValid()) return;
+    const auto parsed = parseTrimTimestamp(text);
+    if (!parsed.has_value()) {
+        emit uiStateChanged();
+        return;
+    }
+    const qint64 minSpan = std::min<qint64>(500, m_sourceVideo.durationMs);
+    const qint64 maxStart = std::max<qint64>(0, m_sourceVideo.durationMs - minSpan);
+    const qint64 nextStart = std::clamp<qint64>(*parsed, 0, maxStart);
+    qint64 nextEnd = m_trimEndMs;
+    if (nextStart + minSpan > nextEnd) {
+        nextEnd = std::clamp<qint64>(nextStart + std::max<qint64>(minSpan, 1000), minSpan, m_sourceVideo.durationMs);
+    }
+    updateTrimRange(nextStart, nextEnd);
+}
+
+void PurrMoViewModel::setTrimEndInput(const QString &text) {
+    if (!m_sourceVideo.isValid()) return;
+    const auto parsed = parseTrimTimestamp(text);
+    if (!parsed.has_value()) {
+        emit uiStateChanged();
+        return;
+    }
+    const qint64 minSpan = std::min<qint64>(500, m_sourceVideo.durationMs);
+    const qint64 nextEnd = std::clamp<qint64>(*parsed, minSpan, m_sourceVideo.durationMs);
+    qint64 nextStart = m_trimStartMs;
+    if (nextEnd - minSpan < nextStart) {
+        nextStart = std::clamp<qint64>(nextEnd - minSpan, 0, nextEnd - minSpan);
+    }
+    updateTrimRange(nextStart, nextEnd);
+}
+
 void PurrMoViewModel::selectSpeedPreset(int index) {
     if (index < 0 || index > 3) return;
     if (m_renderController) m_renderController->resetIfNotRendering();
@@ -723,6 +756,66 @@ QString PurrMoViewModel::formatDuration(qint64 ms) const {
             .arg(tenths);
     }
     return QStringLiteral("%1.%2s").arg(seconds).arg(tenths);
+}
+
+QString PurrMoViewModel::formatTrimTimestamp(qint64 ms) const {
+    const qint64 totalTenths = std::llround(static_cast<double>(std::max<qint64>(0, ms)) / 100.0);
+    const qint64 tenths = totalTenths % 10;
+    const qint64 totalSecs = totalTenths / 10;
+    const qint64 hrs = totalSecs / 3600;
+    const qint64 mins = (totalSecs % 3600) / 60;
+    const qint64 secs = totalSecs % 60;
+    if (hrs > 0) {
+        return QStringLiteral("%1:%2:%3.%4")
+            .arg(hrs)
+            .arg(mins, 2, 10, QLatin1Char('0'))
+            .arg(secs, 2, 10, QLatin1Char('0'))
+            .arg(tenths);
+    }
+    return QStringLiteral("%1:%2.%3")
+        .arg(mins)
+        .arg(secs, 2, 10, QLatin1Char('0'))
+        .arg(tenths);
+}
+
+std::optional<qint64> PurrMoViewModel::parseTrimTimestamp(const QString &text) {
+    QString s = text.trimmed();
+    if (s.isEmpty() || s.startsWith(QLatin1Char('-'))) return std::nullopt;
+    s.replace(QLatin1Char(','), QLatin1Char('.'));
+
+    if (!s.contains(QLatin1Char(':'))) {
+        if (s.endsWith(QLatin1Char('s'), Qt::CaseInsensitive)) {
+            s.chop(1);
+            s = s.trimmed();
+        }
+        bool ok = false;
+        const double sec = s.toDouble(&ok);
+        if (!ok || !std::isfinite(sec) || sec < 0.0) return std::nullopt;
+        return std::llround(sec * 1000.0);
+    }
+
+    const QStringList parts = s.split(QLatin1Char(':'));
+    if (parts.size() == 2) {
+        bool okM = false;
+        bool okS = false;
+        const qint64 mins = parts[0].trimmed().toLongLong(&okM);
+        const double secs = parts[1].trimmed().toDouble(&okS);
+        if (!okM || !okS || mins < 0 || !std::isfinite(secs) || secs < 0.0) return std::nullopt;
+        return mins * 60'000LL + std::llround(secs * 1000.0);
+    }
+    if (parts.size() == 3) {
+        bool okH = false;
+        bool okM = false;
+        bool okS = false;
+        const qint64 hrs = parts[0].trimmed().toLongLong(&okH);
+        const qint64 mins = parts[1].trimmed().toLongLong(&okM);
+        const double secs = parts[2].trimmed().toDouble(&okS);
+        if (!okH || !okM || !okS || hrs < 0 || mins < 0 || !std::isfinite(secs) || secs < 0.0) {
+            return std::nullopt;
+        }
+        return hrs * 3'600'000LL + mins * 60'000LL + std::llround(secs * 1000.0);
+    }
+    return std::nullopt;
 }
 
 QString PurrMoViewModel::formatClipDate(qint64 createdAtMs) const {

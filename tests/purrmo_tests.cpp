@@ -32,6 +32,10 @@
 #include "ui/rounded_image_item.h"
 #include "viewmodel/purrmo_viewmodel.h"
 
+extern "C" {
+#include <libavformat/avformat.h>
+}
+
 using namespace purrmo;
 
 namespace {
@@ -624,6 +628,219 @@ private slots:
         QTest::qWait(200);
         if (!shotDir.isEmpty()) {
             win->grabWindow().save(QDir(shotDir).filePath(QStringLiteral("04_gallery_empty_dark.png")));
+        }
+    }
+
+    // 11. Trim Timestamp Parsing & Direct ViewModel Start/End Inputs
+    void trimTimestampParsingAndDirectInputs() {
+        QCOMPARE(PurrMoViewModel::parseTrimTimestamp(QStringLiteral("0")).value(), 0LL);
+        QCOMPARE(PurrMoViewModel::parseTrimTimestamp(QStringLiteral("12.5")).value(), 12'500LL);
+        QCOMPARE(PurrMoViewModel::parseTrimTimestamp(QStringLiteral("12.5s")).value(), 12'500LL);
+        QCOMPARE(PurrMoViewModel::parseTrimTimestamp(QStringLiteral("12,5")).value(), 12'500LL);
+        QCOMPARE(PurrMoViewModel::parseTrimTimestamp(QStringLiteral("1:30")).value(), 90'000LL);
+        QCOMPARE(PurrMoViewModel::parseTrimTimestamp(QStringLiteral("01:05.5")).value(), 65'500LL);
+        QCOMPARE(PurrMoViewModel::parseTrimTimestamp(QStringLiteral("1:02:03.2")).value(), 3'723'200LL);
+        QVERIFY(!PurrMoViewModel::parseTrimTimestamp(QStringLiteral("")).has_value());
+        QVERIFY(!PurrMoViewModel::parseTrimTimestamp(QStringLiteral("-4")).has_value());
+        QVERIFY(!PurrMoViewModel::parseTrimTimestamp(QStringLiteral("abc")).has_value());
+        QVERIFY(!PurrMoViewModel::parseTrimTimestamp(QStringLiteral("1:2:3:4")).has_value());
+
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ClipRepository repo(tempDir.filePath("trim_vm.db"));
+        RenderController ctrl(&repo);
+        PortalFilePicker picker;
+        PurrMoViewModel vm(&repo, &ctrl, &picker);
+
+        QCOMPARE(vm.formatTrimTimestamp(0), QStringLiteral("0:00.0"));
+        QCOMPARE(vm.formatTrimTimestamp(65'500), QStringLiteral("1:05.5"));
+        QCOMPARE(vm.formatTrimTimestamp(3'723'200), QStringLiteral("1:02:03.2"));
+
+        vm.loadSampleCatClip();
+        QTRY_VERIFY_WITH_TIMEOUT(vm.hasSourceVideo(), 10000);
+
+        vm.setTrimStartInput(QStringLiteral("0.4"));
+        QCOMPARE(vm.trimStartMs(), 400LL);
+        vm.setTrimEndInput(QStringLiteral("0:01.6"));
+        QCOMPARE(vm.trimEndMs(), 1'600LL);
+        QCOMPARE(vm.trimmedDurationMs(), 1'200LL);
+
+        // Invalid input preserves existing trim cleanly
+        vm.setTrimStartInput(QStringLiteral("not-a-time"));
+        QCOMPARE(vm.trimStartMs(), 400LL);
+    }
+
+    // 12. Multi-Audio Track + Multi-Subtitle Preservation (1x Boost, 0.5x Slow-Mo, Muted with Subs)
+    void endToEndMultiAudioAndSubtitlePreservation() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+
+        const QString srtEng = tempDir.filePath("eng.srt");
+        const QString srtHin = tempDir.filePath("hin.srt");
+        {
+            QFile f1(srtEng);
+            QVERIFY(f1.open(QIODevice::WriteOnly | QIODevice::Text));
+            f1.write("1\n00:00:00,200 --> 00:00:01,600\nEnglish PurrMo Line\n\n");
+            QFile f2(srtHin);
+            QVERIFY(f2.open(QIODevice::WriteOnly | QIODevice::Text));
+            f2.write("1\n00:00:00,300 --> 00:00:01,800\nHindi PurrMo Line\n\n");
+        }
+
+        const QString srcMkv = tempDir.filePath("multi_audio_sub.mkv");
+        QProcess ff;
+        ff.start(QStringLiteral("ffmpeg"),
+                 {QStringLiteral("-y"),
+                  QStringLiteral("-f"), QStringLiteral("lavfi"),
+                  QStringLiteral("-i"), QStringLiteral("testsrc=size=320x240:rate=30:duration=2.0"),
+                  QStringLiteral("-f"), QStringLiteral("lavfi"),
+                  QStringLiteral("-i"), QStringLiteral("sine=frequency=440:sample_rate=48000:duration=2.0"),
+                  QStringLiteral("-f"), QStringLiteral("lavfi"),
+                  QStringLiteral("-i"), QStringLiteral("sine=frequency=880:sample_rate=48000:duration=2.0"),
+                  QStringLiteral("-f"), QStringLiteral("srt"), QStringLiteral("-i"), srtEng,
+                  QStringLiteral("-f"), QStringLiteral("srt"), QStringLiteral("-i"), srtHin,
+                  QStringLiteral("-map"), QStringLiteral("0:v"),
+                  QStringLiteral("-map"), QStringLiteral("1:a"),
+                  QStringLiteral("-map"), QStringLiteral("2:a"),
+                  QStringLiteral("-map"), QStringLiteral("3:s"),
+                  QStringLiteral("-map"), QStringLiteral("4:s"),
+                  QStringLiteral("-c:v"), QStringLiteral("libx264"),
+                  QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                  QStringLiteral("-c:a:0"), QStringLiteral("aac"),
+                  QStringLiteral("-c:a:1"), QStringLiteral("libopus"),
+                  QStringLiteral("-c:s"), QStringLiteral("srt"),
+                  QStringLiteral("-metadata:s:a:0"), QStringLiteral("language=eng"),
+                  QStringLiteral("-metadata:s:a:1"), QStringLiteral("language=hin"),
+                  QStringLiteral("-metadata:s:s:0"), QStringLiteral("language=eng"),
+                  QStringLiteral("-metadata:s:s:1"), QStringLiteral("language=hin"),
+                  srcMkv});
+        QVERIFY2(ff.waitForFinished(20000) && ff.exitCode() == 0, "ffmpeg failed to synthesize multi-audio/sub MKV");
+
+        const VideoMetadata meta = MediaExportHelper::inspectVideo(srcMkv, tempDir.path());
+        QVERIFY(meta.hasAudio);
+        QCOMPARE(meta.audioTrackCount, 2);
+        QCOMPARE(meta.subtitleTrackCount, 2);
+
+        auto inspectOutputStreams = [](const QString &path, int &outAud, int &outSub, QStringList &outAudLangs, QStringList &outSubLangs, int &subPacketCount) {
+            outAud = 0;
+            outSub = 0;
+            subPacketCount = 0;
+            outAudLangs.clear();
+            outSubLangs.clear();
+            AVFormatContext *fmt = nullptr;
+            if (avformat_open_input(&fmt, path.toUtf8().constData(), nullptr, nullptr) < 0) return false;
+            if (avformat_find_stream_info(fmt, nullptr) < 0) {
+                avformat_close_input(&fmt);
+                return false;
+            }
+            for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+                AVStream *st = fmt->streams[i];
+                const AVDictionaryEntry *lang = av_dict_get(st->metadata, "language", nullptr, 0);
+                const QString langStr = lang ? QString::fromUtf8(lang->value) : QString();
+                if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                    outAud++;
+                    outAudLangs.append(langStr);
+                } else if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+                    outSub++;
+                    outSubLangs.append(langStr);
+                }
+            }
+            AVPacket *p = av_packet_alloc();
+            while (av_read_frame(fmt, p) >= 0) {
+                if (fmt->streams[p->stream_index]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE && p->size > 2) {
+                    subPacketCount++;
+                }
+                av_packet_unref(p);
+            }
+            av_packet_free(&p);
+            avformat_close_input(&fmt);
+            return true;
+        };
+
+        std::atomic<bool> cancelled{false};
+
+        // 12a. 1x FPS Boost keeps BOTH audio (AAC passthrough + Opus->AAC transcode) AND BOTH subtitles!
+        {
+            ProcessVideoRequest req;
+            req.inputPath = srcMkv;
+            req.outputFilePath = tempDir.filePath("out_boost_multi.mp4");
+            req.thumbnailFilePath = tempDir.filePath("out_boost_multi.jpg");
+            req.tempDir = tempDir.path();
+            req.trimStartMs = 0;
+            req.trimEndMs = meta.durationMs;
+            req.speedPreset = SpeedPreset::NormalBoost;
+            req.smoothnessPreset = SmoothnessPreset::Fast;
+            req.outputQuality = OutputQualityPreset::Original;
+            req.targetFpsPreset = TargetFpsPreset::Fps60;
+            req.muteAudio = false;
+
+            QString err;
+            const RenderResult res = SlowMoVideoProcessor::processVideo(req, cancelled, nullptr, &err);
+            QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
+
+            int aCount = 0, sCount = 0, subPkts = 0;
+            QStringList aLangs, sLangs;
+            QVERIFY(inspectOutputStreams(res.outputFilePath, aCount, sCount, aLangs, sLangs, subPkts));
+            QCOMPARE(aCount, 2);
+            QCOMPARE(sCount, 2);
+            QCOMPARE(aLangs, (QStringList{QStringLiteral("eng"), QStringLiteral("hin")}));
+            QCOMPARE(sLangs, (QStringList{QStringLiteral("eng"), QStringLiteral("hin")}));
+            QVERIFY2(subPkts >= 2, "Expected subtitle text packets in both tracks");
+        }
+
+        // 12b. 0.5x Slow-Mo stretches BOTH audio tracks AND retimes BOTH subtitles!
+        {
+            ProcessVideoRequest req;
+            req.inputPath = srcMkv;
+            req.outputFilePath = tempDir.filePath("out_slow_multi.mp4");
+            req.thumbnailFilePath = tempDir.filePath("out_slow_multi.jpg");
+            req.tempDir = tempDir.path();
+            req.trimStartMs = 0;
+            req.trimEndMs = meta.durationMs;
+            req.speedPreset = SpeedPreset::Half;
+            req.smoothnessPreset = SmoothnessPreset::Fast;
+            req.outputQuality = OutputQualityPreset::Original;
+            req.targetFpsPreset = TargetFpsPreset::Fps60;
+            req.muteAudio = false;
+
+            QString err;
+            const RenderResult res = SlowMoVideoProcessor::processVideo(req, cancelled, nullptr, &err);
+            QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
+
+            int aCount = 0, sCount = 0, subPkts = 0;
+            QStringList aLangs, sLangs;
+            QVERIFY(inspectOutputStreams(res.outputFilePath, aCount, sCount, aLangs, sLangs, subPkts));
+            QCOMPARE(aCount, 2);
+            QCOMPARE(sCount, 2);
+            QVERIFY(subPkts >= 2);
+            const VideoMetadata outMeta = MediaExportHelper::inspectVideo(res.outputFilePath, tempDir.path());
+            QVERIFY(outMeta.durationMs >= 3400 && outMeta.durationMs <= 4500);
+        }
+
+        // 12c. Muted slow-mo with trim still preserves BOTH subtitle tracks!
+        {
+            ProcessVideoRequest req;
+            req.inputPath = srcMkv;
+            req.outputFilePath = tempDir.filePath("out_muted_subs.mp4");
+            req.thumbnailFilePath = tempDir.filePath("out_muted_subs.jpg");
+            req.tempDir = tempDir.path();
+            req.trimStartMs = 150;
+            req.trimEndMs = 1850;
+            req.speedPreset = SpeedPreset::Half;
+            req.smoothnessPreset = SmoothnessPreset::Fast;
+            req.outputQuality = OutputQualityPreset::Original;
+            req.targetFpsPreset = TargetFpsPreset::Fps60;
+            req.muteAudio = true;
+
+            QString err;
+            const RenderResult res = SlowMoVideoProcessor::processVideo(req, cancelled, nullptr, &err);
+            QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
+
+            int aCount = 0, sCount = 0, subPkts = 0;
+            QStringList aLangs, sLangs;
+            QVERIFY(inspectOutputStreams(res.outputFilePath, aCount, sCount, aLangs, sLangs, subPkts));
+            QCOMPARE(aCount, 0);
+            QCOMPARE(sCount, 2);
+            QVERIFY(subPkts >= 2);
         }
     }
 };

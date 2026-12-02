@@ -521,7 +521,16 @@ Item {
                             elide: Text.ElideRight
                         }
                         Text {
-                            text: vm.sourceDisplayWidth + "\u00D7" + vm.sourceDisplayHeight + " \u00B7 " + vm.sourceFps + " fps"
+                            text: {
+                                var base = vm.sourceDisplayWidth + "\u00D7" + vm.sourceDisplayHeight + " \u00B7 " + vm.sourceFps + " fps"
+                                if (vm.sourceAudioTrackCount > 1) {
+                                    base += " \u00B7 " + vm.sourceAudioTrackCount + " audio"
+                                }
+                                if (vm.sourceSubtitleTrackCount > 0) {
+                                    base += " \u00B7 " + vm.sourceSubtitleTrackCount + (vm.sourceSubtitleTrackCount === 1 ? " sub" : " subs")
+                                }
+                                return base
+                            }
                             font.family: theme.fontBody
                             font.weight: Font.Medium
                             font.pixelSize: 12
@@ -940,6 +949,8 @@ Item {
                             trimEndMs: vm.trimEndMs
                             projectedOutputDurationMs: vm.projectedOutputDurationMs
                             onTrimChanged: (s, e) => vm.updateTrimRange(s, e)
+                            onStartInputSubmitted: (text) => vm.setTrimStartInput(text)
+                            onEndInputSubmitted: (text) => vm.setTrimEndInput(text)
                         }
 
                         // 2. Speed & Mode Presets
@@ -1358,9 +1369,12 @@ Item {
                                         }
                                         Text {
                                             anchors.verticalCenter: parent.verticalCenter
-                                            text: !vm.sourceHasAudio
-                                                      ? "No Audio"
-                                                      : (vm.isSpeedFpsBoostOnly ? "Original Audio" : "Slow-Mo Audio")
+                                            text: {
+                                                if (!vm.sourceHasAudio) return "No Audio"
+                                                var base = vm.isSpeedFpsBoostOnly ? "Original Audio" : "Slow-Mo Audio"
+                                                if (vm.sourceAudioTrackCount > 1) return base + " (" + vm.sourceAudioTrackCount + ")"
+                                                return base
+                                            }
                                             font.family: theme.fontDisplay
                                             font.weight: Font.Medium
                                             font.pixelSize: 14
@@ -1372,6 +1386,36 @@ Item {
                                         enabled: vm.sourceHasAudio
                                         cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                                         onClicked: vm.setMuteAudio(false)
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                visible: vm.sourceSubtitleTrackCount > 0 || (vm.sourceAudioTrackCount > 1 && !vm.muteAudio)
+                                spacing: 6
+
+                                PurrMoIcon {
+                                    name: "Subtitles"
+                                    color: theme.primary
+                                    size: 16
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    font.family: theme.fontBody
+                                    font.weight: Font.Medium
+                                    font.pixelSize: 12
+                                    color: theme.primary
+                                    text: {
+                                        var parts = []
+                                        if (vm.sourceAudioTrackCount > 1 && !vm.muteAudio) {
+                                            parts.push("All " + vm.sourceAudioTrackCount + " audio tracks")
+                                        }
+                                        if (vm.sourceSubtitleTrackCount > 0) {
+                                            parts.push(vm.sourceSubtitleTrackCount + (vm.sourceSubtitleTrackCount === 1 ? " subtitle track" : " subtitle tracks"))
+                                        }
+                                        return "Preserving " + parts.join(" & ") + " synced in output MP4."
                                     }
                                 }
                             }
